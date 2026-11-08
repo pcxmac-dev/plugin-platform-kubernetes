@@ -181,7 +181,7 @@ class KubernetesPlugin(MachinePlugin):
              "log read, once confirmed")
     api = "2.1"
     order = 706
-    ICON = "sync"  # icons.js has no helm: two arrows turning, as a controller reconciles
+    ICON = "kubernetes"  # Kubernetes' helm (liminal-libs 1.33.0's icons.js)
     HOOKS = (*MachinePlugin.HOOKS, "choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs")
 
     def __init__(self, machines=None, runner=None, which=None, clock=None, wall=None):
