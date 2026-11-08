@@ -1,0 +1,9 @@
+{
+    "kind": "Config",
+    "apiVersion": "v1",
+    "preferences": {},
+    "clusters": null,
+    "users": null,
+    "contexts": null,
+    "current-context": ""
+}

@@ -1,0 +1,15 @@
+{
+  "major": "1",
+  "minor": "34",
+  "emulationMajor": "1",
+  "emulationMinor": "34",
+  "minCompatibilityMajor": "1",
+  "minCompatibilityMinor": "33",
+  "gitVersion": "v1.34.0",
+  "gitCommit": "f28b4c9efbca5c5c0af716d9f2d5702667ee8a45",
+  "gitTreeState": "clean",
+  "buildDate": "2026-08-27T18:51:08Z",
+  "goVersion": "go1.24.6",
+  "compiler": "gc",
+  "platform": "linux/amd64"
+}

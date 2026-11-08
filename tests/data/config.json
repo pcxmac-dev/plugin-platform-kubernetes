@@ -1,0 +1,18 @@
+{
+    "kind": "Config",
+    "apiVersion": "v1",
+    "preferences": {},
+    "clusters": [
+        {"name": "kind-liminal", "cluster": {"server": "https://127.0.0.1:41867", "certificate-authority-data": "DATA+OMITTED"}},
+        {"name": "docker-desktop", "cluster": {"server": "https://kubernetes.docker.internal:6443", "certificate-authority-data": "DATA+OMITTED"}}
+    ],
+    "users": [
+        {"name": "kind-liminal", "user": {"client-certificate-data": "DATA+OMITTED", "client-key-data": "DATA+OMITTED"}},
+        {"name": "docker-desktop", "user": {"client-certificate-data": "DATA+OMITTED", "client-key-data": "DATA+OMITTED"}}
+    ],
+    "contexts": [
+        {"name": "kind-liminal", "context": {"cluster": "kind-liminal", "user": "kind-liminal"}},
+        {"name": "docker-desktop", "context": {"cluster": "docker-desktop", "user": "docker-desktop", "namespace": "liminal"}}
+    ],
+    "current-context": "kind-liminal"
+}
