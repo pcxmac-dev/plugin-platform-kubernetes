@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0 (2026-11-11)
+
+Its API on its page (plugin API 2.2, liminal-libs 1.49.0; the user: "each plugin should reflect the the API its attached
+to, and present links that provide documentation, the plugin interface should more or less contain what it already has,
+BUT, it should also expose more of what the API is about"). Needs liminal-libs>=1.49.0.
+
+- `apis` (apis.py): two cards, read on kubernetes.io on 2026-11-11. **kubectl**: its pages (the command reference, the
+  quick reference, kubeconfig, the version skew policy), 11 parts of its commands, 7 used, and 18 commands: the 9 it
+  runs, each with what it runs it for (the contexts table, each cluster's version, the five tables, a change's read
+  first, Scale, Restart, Delete, a log), and the notable others (describe, apply, exec, drain …). **Kubernetes API**: the
+  API reference by API group (23 parts: core and apps used, with the version endpoint), its limits in numbers (API
+  Priority and Fairness; 400 requests and 200 changes in flight by default), and the calls kubectl sends for the
+  plugin's commands, read in kubectl's own source where it matters: `scale --current-replicas` reads the deployment's
+  scale subresource and puts it back, `rollout restart` patches the template's restartedAt.
+- `api_facts()`: what it already holds, asking nothing: each kubectl and its version, each context's cluster and the
+  server version it answered with (or why not), the context and namespace shown, when they were read.
+- Tests: the cards are sound; the kubectl card names every command the plugin runs (read from the stand-in kubectl) and
+  no other, and the API card the calls those commands send; the facts ask nothing; with LIMINAL_VENDOR_PAGES=1, every
+  address on the cards answers (all did on 2026-11-11).
+
 ## 0.1.0 (2026-11-08)
 
 Its icon is Kubernetes' helm, drawn in the library's line (liminal-libs 1.33.0's `kubernetes`; the user: "for the docker and kubernetes plugins, use their respective logos"). Needs liminal-libs>=1.33.0.

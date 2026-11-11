@@ -31,10 +31,11 @@ from datetime import datetime, timezone
 from liminal_libs.machines.plugin import MachinePlugin, liminal_scoped
 from liminal_libs.machines.wsl import WslDistribution
 
+from . import apis as cards
 from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, contexts_of, deployment_view, local_time, log_lines,
                       moment, node_view, pod_view, service_view, span, version_of, words)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
 PROBE = "--request-timeout=5s"  # a cluster that does not answer in this long is said not to answer
 READ = "--request-timeout=15s"
@@ -179,7 +180,8 @@ class KubernetesPlugin(MachinePlugin):
     about = ("The clusters kubectl knows (this machine's kubectl, or one inside Liminal's WSL distributions): each context's "
              "nodes, namespaces, pods, deployments and services; a deployment scaled or restarted, a pod deleted, a pod's "
              "log read, once confirmed")
-    api = "2.1"
+    api = "2.2"
+    apis = cards.APIS  # what it attaches to (plugin API 2.2): kubectl and the Kubernetes API it speaks (apis.py)
     order = 706
     ICON = "kubernetes"  # Kubernetes' helm (liminal-libs 1.33.0's icons.js)
     HOOKS = (*MachinePlugin.HOOKS, "choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs")
@@ -321,6 +323,26 @@ class KubernetesPlugin(MachinePlugin):
         """Detached (the platform ending, the plugin turned off): what it read goes; nothing of its own was running."""
         self._forget()
         super().detach()
+
+    def api_facts(self) -> dict:
+        """What it learned of its APIs while it ran (plugin API 2.2), asking nothing: each kubectl and its version, each
+        context's cluster and the server version it answered with, when that was read. Nothing read yet: {}."""
+        with self._rt.lock:
+            r = self._rt.reading
+        if r is None:
+            return {}
+        cli = {"Read": f"{clock(r.when)} (kept {READ_S:g} s)"}
+        for k in r.kubectls:
+            cli[f"kubectl on {k.where}"] = k.client or "its version not said"
+        if r.notes:
+            cli["Not looked in"] = "; ".join(r.notes)
+        api: dict[str, str] = {}
+        for c in r.contexts:
+            api[c.key] = (f"Kubernetes {c.version} at {c.server or '?'}" if c.answering
+                          else f"{c.why or 'not asked'}" + (f" ({c.server})" if c.server else ""))
+        if r.listing is not None and r.shown:
+            api["Shown"] = f"{r.shown}, {namespace_words(r.namespace)}"
+        return {cards.KUBECTL: cli, **({cards.KUBE_API: api} if api else {})}
 
     # -- the hooks -----------------------------------------------------------------------------------------------
     def present(self) -> bool:

@@ -8,7 +8,7 @@ platform: "basically the platform is the interface for the software/hardware whi
 
 ## What it does
 
-A machine plugin of the platform (`liminal_libs.machines.MachinePlugin`, plugin API 2.1, its icon the two turning
+A machine plugin of the platform (`liminal_libs.machines.MachinePlugin`, plugin API 2.2, its icon the two turning
 arrows: the library's icons.js has no helm yet), driving kubectl itself (`kubectl --context=X ... -o json`):
 
 - **kubectl**: this machine's, found on PATH (Docker Desktop's, winget's), and one inside each WSL distribution of
@@ -69,6 +69,26 @@ kubeconfig is copied to `%USERPROFILE%\.kube\config`, but only while the distrib
 Sources: [Docker Desktop: Kubernetes](https://docs.docker.com/desktop/use-desktop/kubernetes/),
 [kind: Using WSL2](https://kind.sigs.k8s.io/docs/user/using-wsl2/), [K3s: Quick start](https://docs.k3s.io/quick-start),
 [minikube: docker driver](https://minikube.sigs.k8s.io/docs/drivers/docker/).
+
+## Its API
+
+What it attaches to, as its page shows it (plugin API 2.2: `apis.py`, read on kubernetes.io on 2026-11-11), each one's
+parts and calls, those the plugin uses first and the rest after them:
+
+- **kubectl**: [kubectl](https://kubernetes.io/docs/reference/kubectl/), its
+  [commands](https://kubernetes.io/docs/reference/kubectl/generated/kubectl/), the
+  [quick reference](https://kubernetes.io/docs/reference/kubectl/quick-reference/),
+  [kubeconfig files](https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/) and the
+  [version skew policy](https://kubernetes.io/releases/version-skew-policy/) (a kubectl within one minor version of its
+  cluster).
+- **Kubernetes API**, which kubectl speaks for the plugin: the [API reference](https://kubernetes.io/docs/reference/kubernetes-api/)
+  by API group, the [API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/),
+  [authenticating](https://kubernetes.io/docs/reference/access-authn-authz/authentication/) and
+  [API Priority and Fairness](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/) (the server's limits).
+
+`api_facts()` says what it learned while it ran, asking nothing: each kubectl's version, each context's server version
+(or why it did not answer), what is shown and when it was read. `LIMINAL_VENDOR_PAGES=1 pytest tests/test_apis.py`
+checks that every address on the cards still answers.
 
 ## Its hooks
 
