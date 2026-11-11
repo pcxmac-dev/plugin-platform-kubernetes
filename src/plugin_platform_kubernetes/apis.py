@@ -31,7 +31,7 @@ KUBECTL_CLI = Api(
     auth=("the kubeconfig's, per context: a client certificate, a bearer token or an exec plugin (a cloud's sign-in); "
           "kubectl config view leaves the secrets out of what the plugin reads"),
     limits="none of its own; the API server's (the Kubernetes API's)",
-    costs="",
+    costs=("nothing of its own; on a cloud's cluster (EKS, AKS, GKE and the like) more replicas can mean more (billed) nodes where an autoscaler adds them, so Scale… can raise that cloud's bill"),
     links=(
         Link("kubectl", "https://kubernetes.io/docs/reference/kubectl/", "docs"),
         Link("kubectl commands", _K + "kubectl/", "reference"),
@@ -113,7 +113,7 @@ KUBERNETES_API = Api(
           "says; what each may do is RBAC's"),
     limits=("API Priority and Fairness queues the requests by priority level; the API server takes at most 400 requests and "
             "200 changes in flight by default (--max-requests-inflight, --max-mutating-requests-inflight), 429 past them"),
-    costs="",
+    costs=("nothing of its own; on a cloud's cluster (EKS, AKS, GKE and the like) more replicas can mean more (billed) nodes where an autoscaler adds them, so Scale… can raise that cloud's bill"),
     links=(
         Link("Kubernetes API reference", _API, "reference"),
         Link("API overview", "https://kubernetes.io/docs/reference/using-api/", "docs"),

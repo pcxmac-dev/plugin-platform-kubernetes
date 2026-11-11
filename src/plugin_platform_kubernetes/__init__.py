@@ -35,7 +35,7 @@ from . import apis as cards
 from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, contexts_of, deployment_view, local_time, log_lines,
                       moment, node_view, pod_view, service_view, span, version_of, words)
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
 PROBE = "--request-timeout=5s"  # a cluster that does not answer in this long is said not to answer
 READ = "--request-timeout=15s"

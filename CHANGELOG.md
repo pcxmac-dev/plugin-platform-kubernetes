@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1 (2026-11-11)
+
+The cards say what can cost money: on a cloud's cluster, Scale… can raise that cloud's bill where an autoscaler adds nodes (the audit before the cloud plugins' keys).
+
 ## 0.2.0 (2026-11-11)
 
 Its API on its page (plugin API 2.2, liminal-libs 1.49.0; the user: "each plugin should reflect the the API its attached
