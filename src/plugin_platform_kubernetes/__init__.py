@@ -35,7 +35,7 @@ from . import apis as cards
 from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, contexts_of, deployment_view, local_time, log_lines,
                       moment, node_view, pod_view, service_view, span, version_of, words)
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
 PROBE = "--request-timeout=5s"  # a cluster that does not answer in this long is said not to answer
 READ = "--request-timeout=15s"
@@ -184,6 +184,7 @@ class KubernetesPlugin(MachinePlugin):
     apis = cards.APIS  # what it attaches to (plugin API 2.2): kubectl and the Kubernetes API it speaks (apis.py)
     order = 706
     ICON = "kubernetes"  # Kubernetes' helm (liminal-libs 1.33.0's icons.js)
+    SECTION = "virtualization"  # drawn under the platform's Virtualization plugins (liminal-platform 0.26.0)
     HOOKS = (*MachinePlugin.HOOKS, "choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs")
 
     def __init__(self, machines=None, runner=None, which=None, clock=None, wall=None):
