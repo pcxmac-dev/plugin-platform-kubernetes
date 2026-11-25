@@ -217,16 +217,13 @@ class KubeRuntime(Runtime):
     mechanism = "kubernetes"
 
     def __init__(self, call: Callable, context: str, cluster: Cluster, settings: Settings, *, wsl: str = "",
-                 where_data: str = "", digest_pull: bool = False):
+                 where_data: str = ""):
         if settings.missing():
             raise Refusal(f"{context}: {settings.missing()}")
         self._call, self.context, self.cluster, self.settings = call, context, cluster, settings
         self.namespace = settings.namespace
         self.wsl, self.where_data = wsl, where_data
         self._services: list | None = None
-        # 0.3.1: liminal-libs 1.95.0's update takes no PULLED_BY_ENGINE (its own digest check, unlike install's and an
-        # added part's): an update's work is handed a runtime whose pull answers the pinned digest, as 0.3.0's did
-        self.digest_pull = bool(digest_pull)
 
     # -- kubectl -------------------------------------------------------------------------------------------------------
     def run(self, *args, ns: bool = True, change: bool = False, timeout: float = READ_S, check: bool = True,
@@ -520,10 +517,7 @@ class KubeRuntime(Runtime):
     def pull(self, pin: ImagePin, line, cancelled) -> str:
         """No download ahead on Kubernetes: the kubelet pulls `<ref>@<digest>` as the pod starts, which a registry can
         answer with that digest's content alone. 0.3.1: said so in the library's word (containers.PULLED_BY_ENGINE),
-        never as a digest checked here (an update's alone answers the pinned digest: `digest_pull`)."""
-        if self.digest_pull:
-            line(f"{pin.ref}: the kubelet pulls it by its digest as its pod starts (no download ahead here)")
-            return pin.digest
+        never as a digest checked here; 0.3.2: an update's too (liminal-libs 1.97.0 takes it there, P1)."""
         return C.PULLED_BY_ENGINE
 
     def make_volume(self, name: str, labels: Mapping) -> bool:

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 (2026-11-25)
+
+On liminal-libs 1.97.0, whose update takes an engine's pull as an install's does (P1). Needs liminal-libs>=1.97.0.
+- 0.3.1's workaround is gone: an update's work is no longer handed a runtime whose pull answers the pinned digest
+  (`digest_pull`, the `apply_plan` override and its thread-local); every pull answers `containers.PULLED_BY_ENGINE`
+  (the kubelet pulls `<ref>@<digest>` as the pod starts), said so on the update's lines too.
+
 ## 0.3.1 (2026-11-25)
 
 On liminal-libs 1.95.0's hooks (SERVICE-INTERFACE.md §9.2); needs liminal-libs>=1.95.0.

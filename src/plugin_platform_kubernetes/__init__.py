@@ -54,7 +54,7 @@ from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, context
                       moment, node_view, pod_view, service_run, service_view, span, version_of, words)
 from .services import ANOTHERS, SIZE, Cluster, KubeRuntime, Settings, is_here, others_in
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
 PROBE = "--request-timeout=5s"  # a cluster that does not answer in this long is said not to answer
 READ = "--request-timeout=15s"
@@ -151,7 +151,6 @@ class _Runtime:
         self.namespace: str | None = None
         self.clusters: dict = {}  # a context's key -> (when, its Cluster or None, why not): its nodes, read for services
         self.full = False  # whether the targets the base keeps were read with their clusters' nodes
-        self.local = threading.local()  # 0.3.1: update, the target whose approved update is carried out now
 
 
 def cell(text, sub=None):
@@ -890,23 +889,8 @@ class KubernetesPlugin(ContainerHost):
         if cluster is None:
             raise Refusal(f"{target.id}: {why}")
         kc = replace(k, service=self._service_command)
-        update = getattr(self._rt.local, "update", "") == target.id
         return KubeRuntime(kc.call, c.name, cluster, self.settings_of(target.id), wsl=k.distribution,
-                           where_data=target.where_data, digest_pull=update)
-
-    def apply_plan(self, plan) -> dict:
-        """The base's; and (0.3.1) an update's runtime answers its pull with the pinned digest (liminal-libs 1.95.0's
-        update takes no PULLED_BY_ENGINE)."""
-        try:
-            p = self._svc.plans.get(plan)
-        except Exception:  # noqa: BLE001 - the base says why
-            return ContainerHost.apply_plan(self, plan)
-        adds = (p.extra.get("options") or {}).get("adds") if isinstance(p.extra, dict) else None
-        self._rt.local.update = p.target if p.action == "update" and not adds else ""
-        try:
-            return ContainerHost.apply_plan(self, plan)
-        finally:
-            self._rt.local.update = ""
+                           where_data=target.where_data)
 
     def service_reads_wanted(self) -> bool:
         """Whether its page reads its clusters' services now: once a service plugin asked, a grant was made, a plan or a

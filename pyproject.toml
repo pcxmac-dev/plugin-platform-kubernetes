@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plugin-platform-kubernetes"
-version = "0.3.1"  # the plugin's own release (CHANGELOG.md); the app shows it on the Plugins view
+version = "0.3.2"  # the plugin's own release (CHANGELOG.md); the app shows it on the Plugins view
 description = "Kubernetes for Liminal: the clusters kubectl knows (this machine's kubectl, or one inside Liminal's WSL distributions), each context's nodes, namespaces, pods, deployments and services, and the changes the platform's page confirms; and Liminal's services hosted on this machine's clusters."
 readme = "README.md"
 requires-python = ">=3.10"
 # the library it plugs into (the machine kind: liminal_libs.machines, plugin API 2.2: its API cards since 1.49.0; the
 # WSL plugins' distributions, never started to look since 1.28.0; the one "run a service" interface, ContainerHost,
 # since 1.93.0; its settings, accepts, found networks and engine pulls since 1.95.0)
-dependencies = ["liminal-libs>=1.95.0"]
+dependencies = ["liminal-libs>=1.97.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
