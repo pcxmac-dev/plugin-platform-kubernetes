@@ -4,53 +4,63 @@
 
 Kubernetes hosts Liminal's services: liminal-libs 1.93.0's one "run a service" interface (`ContainerHost`), through a
 runtime of its own (`services.KubeRuntime`), on this machine's clusters, k3s inside Liminal-Ubuntu first. Monday list
-items 34 and 35's foundation; service-containers-design §4.3, and the networking design's §8. Needs liminal-libs>=1.93.0.
+items 34 and 35's foundation; service-containers-design §4.3, and the networking design's §8; with the user's answers of
+2026-11-25: "Bare Pods, no restart" and "user has to define these things before creating instances". Needs
+liminal-libs>=1.93.0.
 - **Its targets**: each context whose server is this machine's (a loopback address, `kubernetes.docker.internal`), or
   whose kubectl runs inside a running Liminal distribution (k3s), ready while its cluster answers and its nodes can be
   read; a server elsewhere is "not here" (decision 13: a service's data stays on this machine); a kubectl in a stopped
   distribution is not even looked for, and a distribution stopped since it was read refuses every plan before any
   command. Its nodes say which balancer binds their addresses (Docker Desktop's on this PC's own; k3s' ServiceLB; none),
   where this machine reaches a published port, their architecture, their pods' ranges and the images they hold; they are
-  read only once a service plugin asked, a grant, a plan or a work is held, or the shown context has one of Liminal's
-  services (otherwise its page asks nothing more than before).
+  read only once a service plugin asked, a grant, a setting, a plan or a work is held, or the shown context has one of
+  Liminal's services (otherwise its page asks nothing more than before).
+- **What you define first, per cluster** (its page's Clusters for services, kept through the login as
+  `KUBERNETES_CLUSTERS`; Set… and Claim size…, its page's alone): the namespace, the storage class and each service's
+  claim size. Nothing of the cluster's is guessed: until they are set, every plan there is refused in words ("set this
+  cluster's namespace on its page first", its storage class, "set the claim size of jenkins/ci …"). No namespace is ever
+  made, labelled or deleted by a plan: one you name that is not there is made (`kubectl create namespace`) only on your
+  second confirmation on the page (`create`); one that holds anything that is not Liminal's (beyond what every namespace
+  holds of its own) is refused, when you set it and again at each plan: never shared, the stricter of the two paths. A
+  storage class that is not there is refused; another namespace is refused while services or their claims of Liminal's
+  are in the one set.
 - **Its objects**, applied with `kubectl apply --server-side --field-manager=liminal --force-conflicts -f -`, their JSON
   on standard input (`Kubectl.call`: kubectl given standard input, bytes and a file; through WSL as `wsl -d <distribution>
-  --exec kubectl`, so that a backup's bytes cross unchanged), in the namespace `liminal` (made by the first install,
-  never deleted). Per part, named as the interface names its container: a Deployment (replicas 0 when made and while
-  stopped, 1 while it runs; Recreate; `<ref>@<digest>` with IfNotPresent; its memory limit; a nodeSelector on
-  kubernetes.io/os; terminationGracePeriodSeconds from stop_s; readiness on its health port; fsGroup from its volume's
-  owner; no service account token, no service links), the interface's labels as its pod template's annotations (a
-  label's value holds no `/`: the labels are app.kubernetes.io/managed-by=liminal, liminal/kind, liminal/service
-  `<owner>-<name>` and liminal/part); a LoadBalancer Service for its ports, else a NodePort (decision 12 a, "differs":
-  its port at the node's address is one from 30000 to 32767, read back from the Service); a Secret for its secrets (the
-  value on standard input alone, handed to the container by `secretKeyRef`; `accept_kept_secret` says it lives in the
-  cluster's datastore, k3s' unencrypted unless set up so); a NetworkPolicy for its published ports. Per volume a claim
-  (ReadWriteOnce, the default storage class, 8Gi asked), its volume set to Retain once bound. Per service a
-  NetworkPolicy, `liminal-<owner>-<name>`: its pods take nothing in but from each other and on their published ports.
-  Nothing is made over a claim, a policy or a Deployment of that name that is not the service's own.
-- **Its mapping of the interface**: Start and Stop scale to 1 and 0 (Stop waits for its pods to go); a pull is the
-  kubelet's, by digest, as the pod starts ("differs"); a seed is written into its new claim by a throwaway pod of the
-  service's own image, run as the volume's owner, from a ConfigMap, never over a file already there (an image pinned
-  without tar takes no seed: "cannot"); an update's backup is a tar through its own image's tar in a throwaway pod
-  (`kubectl exec`), a rollback's restore the same, and a stopped service's readable file is read the same way. The
-  interface's `…-previous` container is a revision: kept as previous, the Deployment's revision is marked (annotations)
-  and its current name left vacant until the next create applies the new template; named back, it is `kubectl rollout
-  undo --to-revision`. Remove deletes a part's Deployment, Service, Secret and NetworkPolicy, never a claim; Delete its
-  data sets each claim's volume to Delete, then deletes the claim, so that its provisioner deletes its files.
-- **Its fit says what differs**: the pull; the lifecycle (a Deployment's pod is restarted by the kubelet after a crash,
-  and one running comes back when its cluster restarts: replicas 0 stays stopped); the network (its pods take the
-  cluster's own addresses, not the subnet the firewall hands out, which is held for its names); a NodePort; a port for
-  this machine alone on Docker Desktop's balancer or on k3s' ServiceLB outside WSL.
-- **Its page** gains Liminal's services, Waiting for your answer, Service plugins and Kept data (the base's). Its own
-  changes (choose_context, choose_namespace, scale, restart, delete_pod) are its page's alone (PAGE_ONLY_HOOKS), its
-  reads declared (READ_HOOKS: refresh, logs); Scale… of a service's Deployment past 1 is refused, pointing at its owner's
-  page.
-- Its API cards name every command a service's plans run (apply, annotate, patch, rollout undo, wait, exec; get, scale,
-  delete and logs of more kinds) and what each sends the API server.
+  --exec kubectl`, so that a backup's bytes cross unchanged), in the namespace you set. Per part, named as the interface
+  names its container: a ConfigMap keeping the part while it is stopped (its Pod's, Service's and ports' policy's
+  manifests; the interface's labels as its annotations, since a label's value holds no `/`), and while it runs a bare Pod
+  of that name, `restartPolicy: Never` (decision 6: a crashed service stays down, its exit code and last lines read for
+  the page), made by Start and deleted by Stop, so one Pod at most and the old one always gone before the new one
+  (`<ref>@<digest>` with IfNotPresent; its memory limit; a nodeSelector on kubernetes.io/os; terminationGracePeriodSeconds
+  from stop_s; readiness on its health port; fsGroup from its volume's owner; no service account token, no service
+  links); a LoadBalancer Service for its ports, else a NodePort (decision 12 a, "differs": its port at the node's address
+  is one from 30000 to 32767, read back from the Service); a Secret for its secrets (the value on standard input alone,
+  read by `secretKeyRef`; `accept_kept_secret` says it lives in the cluster's datastore, k3s' unencrypted unless set up
+  so); a NetworkPolicy for its ports. The Service, Secret and ports' policy are the part's while its current or previous
+  ConfigMap is. Per volume a claim (ReadWriteOnce, the storage class and the size you set), its volume set to Retain once
+  bound. Per service a NetworkPolicy, `liminal-<owner>-<name>`: its pods take nothing in but from each other and on their
+  published ports. Nothing is made over a claim, a policy or a part of that name that is not the service's own.
+- **Its mapping of the interface**: the previous container is the part's ConfigMap renamed …-previous, as Docker renames
+  its container; a rollback names it back, the base's kept backup put back when asked. A pull is the kubelet's, by
+  digest, as the pod starts ("differs"); a seed is written into its new claim by a throwaway pod of the service's own
+  image, run as the volume's owner, from a ConfigMap, never over a file already there (an image pinned without tar takes
+  no seed: "cannot"); an update's backup is a tar through its own image's tar in a throwaway pod (`kubectl exec`), a
+  rollback's restore the same, and a stopped service's readable file is read the same way. Remove deletes a part's Pod,
+  ConfigMap, Service, Secret and NetworkPolicy, never a claim; Delete its data sets each claim's volume to Delete, then
+  deletes the claim, so that its provisioner deletes its files.
+- **Its fit says what differs**: the pull; the network (its pods take the cluster's own addresses, not the subnet the
+  firewall hands out, which is held for its names); a NodePort; a port for this machine alone on Docker Desktop's
+  balancer or on k3s' ServiceLB outside WSL. Its lifecycle is exact: nothing restarts a bare Pod.
+- **Its page** gains Liminal's services, Waiting for your answer, Service plugins and Kept data (the base's) and Clusters
+  for services (its own). Its own changes (choose_context, choose_namespace, scale, restart, delete_pod, set_cluster,
+  set_claim_size) are its page's alone (PAGE_ONLY_HOOKS), its reads declared (READ_HOOKS: refresh, logs); Delete… of a
+  service's Pod is refused, pointing at its owner's page.
+- Its API cards name every command a service's plans and its settings run (apply, create namespace, patch, wait, exec;
+  get, delete and logs of more kinds) and what each sends the API server.
 - Tests: `test_services.py` (k3s inside Liminal-Ubuntu, kind on this machine and a cluster elsewhere, on the stand-in
-  cluster `kubefake.py`, the library's stand-in firewall and WSL plugin, attached to a real apps.App: the manifests on
-  standard input, the canary secret, the stopped distribution, the guards, the revisions, the conformance sequence); each
-  of its 21 gates taken out once made a test fail.
+  cluster `kubefake.py`, the library's stand-in firewall and WSL plugin, attached to a real apps.App: the settings and
+  their refusals, the manifests on standard input, the canary secret, a crash left down, the stopped distribution, the
+  guards, the previous part, the conformance sequence); each of its 30 gates taken out once made a test fail.
 
 ## 0.2.2 (2026-11-15)
 

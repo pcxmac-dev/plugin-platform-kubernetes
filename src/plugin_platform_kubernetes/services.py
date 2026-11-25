@@ -1,34 +1,39 @@
 """Kubernetes' mapping of the one "run a service" interface (0.3.0, on liminal-libs 1.93.0's ContainerHost; the design's
-§4.3 and SERVICE-INTERFACE §5): `KubeRuntime`, one context's mechanism, and `Cluster`, what its nodes say.
+§4.3 and SERVICE-INTERFACE §5, with the user's answers of 2026-11-25: "Bare Pods, no restart"; "user has to define these
+things before creating instances"): `KubeRuntime`, one context's mechanism, and `Cluster`, what its nodes say.
+
+Nothing of the cluster's is guessed: the namespace, the storage class and each service's claim size are the user's,
+set on the plugin's page for each context (kept through the login) before any plan there. No namespace is ever made,
+labelled or deleted here (one you name that does not exist is made only on your own second confirmation, on the page);
+one holding objects that are not Liminal's is refused.
 
 Every object is given with `kubectl apply --server-side --field-manager=liminal --force-conflicts -f -`, its JSON on
-standard input (a Secret's value travels there alone, never on a command line), in the namespace `liminal` (made by the
-first install, never deleted). For each part of a service, named as the interface names a container
-(`liminal-<owner>-<name>-<part>`):
-- a Deployment: replicas 0 while stopped and 1 while it runs (Start and Stop scale it), strategy Recreate (never two
-  pods on one claim), `<ref>@<digest>` with IfNotPresent, a memory limit, a nodeSelector on kubernetes.io/os,
-  terminationGracePeriodSeconds from stop_s, readiness on its health port, fsGroup from its volume's owner, no service
-  account token and no service links; the interface's labels as annotations on its pod template (a label's value holds no
-  `/`), so that each revision carries its own;
+standard input (a Secret's value travels there alone, never on a command line), in that namespace. For each part of a
+service, named as the interface names a container (`liminal-<owner>-<name>-<part>`):
+- a ConfigMap of that name: the part as the interface's container is, kept while it is stopped (its Pod's manifest, its
+  Service's and its ports' NetworkPolicy, and the interface's labels as its annotations); renamed to …-previous for a
+  rollback, as Docker's container is;
+- a bare Pod of that name while it runs, `restartPolicy: Never` (decision 6: nothing restarts it after a crash; a
+  crashed Pod stays, its exit code and last lines read for the page), made by Start from the ConfigMap and deleted by
+  Stop (given its terminationGracePeriodSeconds), so one Pod at most, the old one always gone before the new one;
+  `<ref>@<digest>` with IfNotPresent, a memory limit, a nodeSelector on kubernetes.io/os, readiness on its health port,
+  fsGroup from its volume's owner, no service account token and no service links;
 - a Service for its ports: a LoadBalancer where the cluster's balancer binds the node's own addresses (Docker Desktop's,
   k3s' ServiceLB), else a NodePort (a port from 30000 to 32767 at the node's address: "differs", decision 12 a);
-- a Secret, when it names secrets; a NetworkPolicy letting its published ports in;
-- a PersistentVolumeClaim per volume (ReadWriteOnce, the default storage class, CLAIM asked), its PersistentVolume set
-  to Retain once bound, deleted only by delete_data (the claim's volume set to Delete first, so its files go with it).
-And one NetworkPolicy per service (`liminal-<owner>-<name>`): its pods take nothing in but from each other and on their
-published ports.
+- a Secret, when it names secrets (a container reads it by `secretKeyRef` alone); a NetworkPolicy letting its ports in.
+The Service, the Secret and the ports' NetworkPolicy are the part's, kept while its current or its previous ConfigMap
+is. Per volume a PersistentVolumeClaim (ReadWriteOnce, the storage class and the size you set), its PersistentVolume set
+to Retain once bound, deleted only by delete_data (the volume set to Delete first, so its files go with it). Per service
+a NetworkPolicy (`liminal-<owner>-<name>`): its pods take nothing in but from each other and on their published ports.
 
-The interface's "previous container" is a revision: renaming the current one to …-previous marks the Deployment's
-revision as the one kept (annotations) and leaves its current name vacant until the next create applies the new template;
-naming it back is `kubectl rollout undo --to-revision`. A seed, a backup, a restore and a stopped service's readable file
-go through a throwaway pod of the service's own image (it needs a shell and tar there: an image pinned without tar can
-take no seed), run as its volume's owner, deleted at once.
-
-Never a privileged container, a capability, a hostPath, a hostPort, the host's network, PID or IPC namespace, a service
-account token, or a restart policy of its own (a Deployment's pods are restarted by the kubelet: the fit says so)."""
+A seed, a backup, a restore and a stopped service's readable file go through a throwaway pod of the service's own image
+(it needs a shell and tar there: an image pinned without tar can take no seed), run as its volume's owner, deleted at
+once. Never a privileged container, a capability, a hostPath, a hostPort, the host's network, PID or IPC namespace, a
+service account token, a controller that restarts a pod, or a namespace of its own making."""
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,21 +46,19 @@ from liminal_libs.machines.containers import Aspect, Fit, ImagePin, ServiceSpec
 
 from .kubectl import log_lines
 
-NS = "liminal"  # every service's objects; made by the first install, never deleted
 MANAGER = "liminal"  # the server-side apply's field manager
-CLAIM = "8Gi"  # what a claim asks for (the spec says no size; k3s' local-path does not hold a claim to it)
 READ = "--request-timeout=15s"
 CHANGE = "--request-timeout=60s"
 READ_S, CHANGE_S, WAIT_S, BACKUP_S = 60.0, 300.0, 300, 3600.0
 MANAGED = ("app.kubernetes.io/managed-by", "liminal")
 KIND, SERVICE, PART = "liminal/kind", "liminal/service", "liminal/part"
-PREVIOUS = "liminal.k8s/previous"  # the revision kept for a rollback (the interface's …-previous)
-PREVIOUS_IMAGE = "liminal.k8s/previous-image"
-VACANT = "liminal.k8s/vacant"  # "true": the current name renamed away, until the next create
 SUBNET = "liminal.k8s/held-subnet"  # what the firewall handed out (its pods take the cluster's own addresses)
-REVISION = "deployment.kubernetes.io/revision"
 LOOPBACK = ("127.0.0.1", "localhost", "::1", "[::1]", "kubernetes.docker.internal")
 SUFFIX = "-previous"
+SIZE = re.compile(r"^[1-9][0-9]{0,5}(Mi|Gi|Ti)$")  # a claim's size, as you set it
+# what every namespace holds of its own: not counted as another's objects
+OWN_OF_EVERY_NAMESPACE = {("ConfigMap", "kube-root-ca.crt")}
+ANOTHERS = "pods,deployments,statefulsets,daemonsets,jobs,services,configmaps,secrets,persistentvolumeclaims,networkpolicies"
 
 
 class KubeFailed(RuntimeError):
@@ -98,7 +101,7 @@ def labelled(labels: Mapping) -> dict:
 
 
 def split(container: str) -> tuple[str, bool]:
-    """A container's name as (its Deployment's name, whether it names the previous revision)."""
+    """A container's name as (its part's name, whether it names the previous one)."""
     return (container[:-len(SUFFIX)], True) if container.endswith(SUFFIX) else (container, False)
 
 
@@ -110,13 +113,8 @@ def annotations(obj: Mapping) -> dict:
     return dict(meta(obj).get("annotations") or {})
 
 
-def template(d: Mapping) -> dict:
-    return dict(((d or {}).get("spec") or {}).get("template") or {})
-
-
-def image_of(d: Mapping) -> str:
-    cs = (template(d).get("spec") or {}).get("containers") or [{}]
-    return str(cs[0].get("image") or "")
+def is_liminal(obj: Mapping) -> bool:
+    return (meta(obj).get("labels") or {}).get(MANAGED[0]) == MANAGED[1]
 
 
 def host_of(server: str) -> str:
@@ -130,6 +128,19 @@ def host_of(server: str) -> str:
 def is_here(server: str) -> bool:
     h = host_of(server).lower()
     return h in LOOPBACK or h.startswith("127.")
+
+
+def others_in(items: list) -> list[str]:
+    """What of a namespace is not Liminal's (kind/name), leaving out what every namespace holds of its own."""
+    out = []
+    for o in items:
+        kind, name = str(o.get("kind") or ""), str(meta(o).get("name") or "")
+        if is_liminal(o) or (kind, name) in OWN_OF_EVERY_NAMESPACE:
+            continue
+        if kind == "Secret" and o.get("type") == "kubernetes.io/service-account-token":
+            continue
+        out.append(f"{kind.lower()}/{name}")
+    return out
 
 
 # -- what a cluster's nodes say -------------------------------------------------------------------------------------------
@@ -173,23 +184,46 @@ class Cluster:
         return "node-port" if self.balancer == "none" else "cluster-lb"
 
 
+@dataclass(frozen=True)
+class Settings:
+    """What the user set for a context on the plugin's page (kept through the login): the namespace, the storage class,
+    each service's claim size ({sid: "20Gi"}). Nothing of these is guessed."""
+
+    namespace: str = ""
+    storage_class: str = ""
+    sizes: Mapping = field(default_factory=dict)
+
+    def missing(self) -> str:
+        """What a plan on this context still waits for, in words ("" when nothing)."""
+        if not self.namespace:
+            return "set this cluster's namespace on its page first"
+        if not self.storage_class:
+            return "set this cluster's storage class on its page first"
+        return ""
+
+
 # -- the runtime ---------------------------------------------------------------------------------------------------------
 class KubeRuntime(Runtime):
     """One context's mechanism. `call(*args, timeout=, stdin=, binary=, out=) -> (code, out, err)` runs kubectl (its
-    Kubectl.call); `cluster` what its nodes said; `wsl` whether its node runs inside WSL (the words for your network)."""
+    Kubectl.call); `cluster` what its nodes said; `settings` what you set for it; `wsl` its distribution (the words for
+    your network)."""
 
     mechanism = "kubernetes"
 
-    def __init__(self, call: Callable, context: str, cluster: Cluster, *, wsl: str = "", where_data: str = "",
-                 lan_words: str = ""):
-        self._call, self.context, self.cluster = call, context, cluster
-        self.wsl, self.where_data, self.lan_words = wsl, where_data, lan_words
+    def __init__(self, call: Callable, context: str, cluster: Cluster, settings: Settings, *, wsl: str = "",
+                 where_data: str = ""):
+        if settings.missing():
+            raise Refusal(f"{context}: {settings.missing()}")
+        self._call, self.context, self.cluster, self.settings = call, context, cluster, settings
+        self.namespace = settings.namespace
+        self.wsl, self.where_data = wsl, where_data
         self._services: list | None = None
 
     # -- kubectl -------------------------------------------------------------------------------------------------------
     def run(self, *args, ns: bool = True, change: bool = False, timeout: float = READ_S, check: bool = True,
             stdin: bytes | None = None, binary: bool = False, out: str | None = None):
-        argv = [f"--context={self.context}", CHANGE if change else READ, *(("-n", NS) if ns else ()), *map(str, args)]
+        argv = [f"--context={self.context}", CHANGE if change else READ, *(("-n", self.namespace) if ns else ()),
+                *map(str, args)]
         code, stdout, stderr = self._call(*argv, timeout=timeout, stdin=stdin, binary=binary, out=out)
         if check and code != 0:
             words = (stderr if isinstance(stderr, str) else (stderr or b"").decode("utf-8", "replace")).strip()
@@ -204,8 +238,9 @@ class KubeRuntime(Runtime):
             raise KubeFailed(f"kubectl gave no JSON ({e})") from None
         return data if isinstance(data, dict) else {}
 
-    def _items(self, kinds: str, sel: str, ns: bool = True) -> list[dict]:
-        return [i for i in self._json("get", kinds, "-l", sel, ns=ns).get("items") or [] if isinstance(i, dict)]
+    def _items(self, kinds: str, sel: str = "", ns: bool = True) -> list[dict]:
+        args = ("get", kinds, *(("-l", sel) if sel else ()))
+        return [i for i in self._json(*args, ns=ns).get("items") or [] if isinstance(i, dict)]
 
     def _get(self, kind: str, name: str, ns: bool = True) -> dict | None:
         code, out, err = self.run("get", kind, name, "-o", "json", ns=ns, check=False)
@@ -226,22 +261,40 @@ class KubeRuntime(Runtime):
                  change=True, timeout=CHANGE_S, stdin=raw)
         self._services = None
 
-    def _annotate(self, name: str, **marks) -> None:
-        pairs = [f"{k}-" if v is None else f"{k}={v}" for k, v in marks.items()]
-        self.run("annotate", f"deployment/{name}", "--overwrite", *pairs, change=True, timeout=CHANGE_S)
+    def _delete(self, *targets: str) -> None:
+        if targets:
+            self.run("delete", *targets, "--ignore-not-found", change=True, timeout=CHANGE_S)
+            self._services = None
 
-    def _scale(self, name: str, n: int) -> None:
-        self.run("scale", f"deployment/{name}", f"--replicas={int(n)}", change=True, timeout=CHANGE_S)
+    def _meta(self, name: str, sid: str, kind: str, part: str = "", ann: Mapping | None = None) -> dict:
+        return {"name": name, "namespace": self.namespace, "labels": klabels(sid, kind, part),
+                "annotations": dict(ann or {"liminal.service": sid})}
 
-    def _namespace(self) -> dict:
-        return {"apiVersion": "v1", "kind": "Namespace",
-                "metadata": {"name": NS, "labels": {MANAGED[0]: MANAGED[1]}}}
+    # -- the namespace you set: never made here, never another's ---------------------------------------------------------
+    def namespace_words(self) -> str:
+        """Why the namespace you set cannot take a service now ("" when it can): it is not there, or it holds objects
+        that are not Liminal's (refused, never shared: the stricter of the two paths)."""
+        if self._get("namespace", self.namespace, ns=False) is None:
+            return (f"the namespace {self.namespace} is not there: set it again on this cluster's page, which makes it "
+                    "on your second confirmation")
+        others = others_in(self._items(ANOTHERS))
+        if others:
+            return (f"the namespace {self.namespace} holds what is not Liminal's ({', '.join(others[:4])}"
+                    + (f" and {len(others) - 4} more" if len(others) > 4 else "") + "): a service is never put beside "
+                    "another's objects; name one of its own on this cluster's page")
+        return ""
 
     # -- what it reads -------------------------------------------------------------------------------------------------
     def fit(self, spec: ServiceSpec | None) -> Fit:
         c = self.cluster
         aspects: dict[str, Aspect] = {}
         if spec is not None:
+            ns = self.namespace_words()
+            if ns:
+                aspects["namespace"] = Aspect("cannot", ns)
+            if spec.volumes() and not SIZE.match(str(self.settings.sizes.get(spec.sid) or "")):
+                aspects["volumes"] = Aspect("cannot", f"set the claim size of {spec.sid} for {self.context} on its "
+                                                      "page first")
             for p in spec.parts:
                 if p.image.system != "linux" or c.system != "linux":
                     aspects["image"] = Aspect("cannot", "this cluster's nodes run Linux images alone")
@@ -266,92 +319,87 @@ class KubeRuntime(Runtime):
                                                          "cannot be held to this machine alone")
                 else:
                     aspects["ports"] = Aspect("exact", f"a LoadBalancer Service at {c.reach or 'the node'}")
-            aspects["volumes"] = Aspect("exact", f"claims of the default storage class ({CLAIM} asked, ReadWriteOnce), "
-                                                 f"kept (Retain), {self.where_data}")
-            aspects["lifecycle"] = Aspect("differs", "a Deployment's pod is restarted by the kubelet after a crash, and "
-                                                     "one running comes back when its cluster restarts; stopped "
-                                                     "(replicas 0) it stays stopped")
+            aspects.setdefault("volumes", Aspect("exact", f"claims of the storage class {self.settings.storage_class} "
+                                                          f"({self.settings.sizes.get(spec.sid)} each, ReadWriteOnce), "
+                                                          f"kept (Retain), {self.where_data}"))
+            aspects["lifecycle"] = Aspect("exact", "a bare Pod, restartPolicy Never: nothing restarts it after a crash "
+                                                   "(it stays down, its exit and last lines on the page)")
             aspects["network"] = Aspect("differs", "its pods take the cluster's own addresses ("
                                                    + (", ".join(c.pod_cidrs) or "its pod range")
                                                    + "), not the subnet the firewall hands out; a NetworkPolicy keeps "
                                                      "other pods out where the cluster's network enforces it")
         return Fit.judged(aspects)
 
-    def _service_items(self) -> tuple[list[dict], list[dict]]:
-        items = self._items("deployments,pods", selector(kind="service"))
-        return ([i for i in items if i.get("kind") == "Deployment"], [i for i in items if i.get("kind") == "Pod"])
+    def _parts(self) -> tuple[list[dict], dict[str, dict]]:
+        """Liminal's parts (their ConfigMaps) and the Pods by name."""
+        items = self._items("configmaps,pods", selector(kind="service"))
+        return ([i for i in items if i.get("kind") == "ConfigMap"],
+                {str(meta(i).get("name")): i for i in items if i.get("kind") == "Pod"})
 
     @staticmethod
-    def _pods_of(name: str, d: Mapping, pods: list) -> list[dict]:
-        part = meta(d).get("labels", {}).get(PART, "")
-        svc = meta(d).get("labels", {}).get(SERVICE, "")
-        return [p for p in pods if (meta(p).get("labels") or {}).get(PART) == part
-                and (meta(p).get("labels") or {}).get(SERVICE) == svc and not meta(p).get("deletionTimestamp")]
+    def _manifest(cm: Mapping, key: str = "pod") -> dict:
+        try:
+            return json.loads(((cm or {}).get("data") or {}).get(key) or "null") or {}
+        except ValueError:
+            return {}
 
-    @staticmethod
-    def _row(d: Mapping, pods: list) -> dict:
-        """A Deployment's current part as the interface reads a container: stopped (replicas 0) is "exited"; a pod
-        running and ready "running" (healthy); waiting, pulling, crashing or restarting "restarting" (the kubelet tries
-        again), with its last exit."""
-        name = str(meta(d).get("name") or "")
-        ann = dict(template(d).get("metadata", {}).get("annotations") or {})
-        image = image_of(d)
-        want = int(((d.get("spec") or {}).get("replicas")) or 0)
+    def _image(self, cm: Mapping) -> str:
+        cs = (self._manifest(cm).get("spec") or {}).get("containers") or [{}]
+        return str(cs[0].get("image") or "")
+
+    def _row(self, cm: Mapping, pod: Mapping | None) -> dict:
+        """A part as the interface reads a container: no Pod (stopped) is "exited" 0; a Pod running "running" (healthy
+        once ready); waiting or pulling "restarting"; ended (it is never restarted) "exited" with its exit code."""
+        name = str(meta(cm).get("name") or "")
+        ann = annotations(cm)
+        image = self._image(cm)
         state, exit_, health, since = "exited", 0, "", ""
-        if want > 0:
-            state, exit_ = "restarting", None
-            pod = sorted(pods, key=lambda p: str(meta(p).get("creationTimestamp") or ""))[-1] if pods else None
-            if pod is not None:
-                st = pod.get("status") or {}
-                since = str(st.get("startTime") or "")
-                cs = (st.get("containerStatuses") or [{}])[0]
-                now, last = cs.get("state") or {}, cs.get("lastState") or {}
-                if st.get("phase") == "Running" and "running" in now:
-                    state, health = "running", "healthy" if cs.get("ready") else "starting"
-                else:
-                    ended = now.get("terminated") or last.get("terminated") or {}
-                    waiting = (now.get("waiting") or {}).get("reason")
-                    exit_ = ended.get("exitCode", waiting)
-        return {"name": ann.get("liminal.part", ""), "container": name, "role": "current", "state": state,
-                "exit": exit_, "health": health, "image": image.split("@", 1)[0],
+        if pod is not None and not meta(pod).get("deletionTimestamp"):
+            st = pod.get("status") or {}
+            since = str(st.get("startTime") or "")
+            cs = (st.get("containerStatuses") or [{}])[0]
+            now = cs.get("state") or {}
+            phase = st.get("phase")
+            if phase in ("Succeeded", "Failed") or "terminated" in now:
+                state, exit_ = "exited", (now.get("terminated") or {}).get("exitCode", 1 if phase == "Failed" else 0)
+            elif phase == "Running" and "running" in now:
+                state, health, exit_ = "running", "healthy" if cs.get("ready") else "starting", None
+            else:
+                state, exit_ = "restarting", (now.get("waiting") or {}).get("reason")
+        _, previous = split(name)
+        return {"name": ann.get("liminal.part", ""), "container": name, "role": "previous" if previous else "current",
+                "state": state, "exit": exit_, "health": health, "image": image.split("@", 1)[0],
                 "digest": image.split("@", 1)[1] if "@" in image else "", "since": since}
 
     def hosted(self) -> list[dict]:
         by: dict[str, dict] = {}
-        deployments, pods = self._service_items()
-        for d in deployments:
-            dann, tann = annotations(d), dict(template(d).get("metadata", {}).get("annotations") or {})
-            sid = tann.get("liminal.service", "")
+        maps, pods = self._parts()
+        for cm in sorted(maps, key=lambda m: str(meta(m).get("name"))):
+            ann, name = annotations(cm), str(meta(cm).get("name") or "")
+            sid = ann.get("liminal.service", "")
             if not sid:
                 continue
             row = by.setdefault(sid, {"sid": sid, "parts": [], "spec": None, "spec_sha": "", "platform": "",
                                       "lifecycle": "page", "made": ""})
-            name = str(meta(d).get("name") or "")
-            if dann.get(VACANT) != "true":
-                row["parts"].append(self._row(d, self._pods_of(name, d, pods)))
-            if PREVIOUS in dann:
-                image = dann.get(PREVIOUS_IMAGE, "")
-                row["parts"].append({"name": tann.get("liminal.part", ""), "container": name + SUFFIX,
-                                     "role": "previous", "state": "exited", "exit": 0, "health": "",
-                                     "image": image.split("@", 1)[0],
-                                     "digest": image.split("@", 1)[1] if "@" in image else "", "since": ""})
-            if row["spec"] is None or dann.get(VACANT) != "true":
+            part = self._row(cm, None if split(name)[1] else pods.get(name))
+            row["parts"].append(part)
+            if part["role"] == "current" or row["spec"] is None:
                 try:
-                    row["spec"] = json.loads(tann.get("liminal.spec") or "null")
+                    row["spec"] = json.loads(ann.get("liminal.spec") or "null")
                 except ValueError:
                     row["spec"] = None
-                row.update({"spec_sha": tann.get("liminal.spec-sha", ""), "platform": tann.get("liminal.platform", ""),
-                            "lifecycle": tann.get("liminal.lifecycle", "page"), "made": tann.get("liminal.made", "")})
+                row.update({"spec_sha": ann.get("liminal.spec-sha", ""), "platform": ann.get("liminal.platform", ""),
+                            "lifecycle": ann.get("liminal.lifecycle", "page"), "made": ann.get("liminal.made", "")})
         return list(by.values())
 
     def volumes(self) -> list[dict]:
         claims = self._items("persistentvolumeclaims", selector(kind="volume"))
         users: dict[str, list[str]] = {}
-        for d in self._items("deployments", selector(kind="service")):
-            for v in (template(d).get("spec") or {}).get("volumes") or []:
+        for cm in self._parts()[0]:
+            for v in (self._manifest(cm).get("spec") or {}).get("volumes") or []:
                 claim = (v.get("persistentVolumeClaim") or {}).get("claimName")
                 if claim:
-                    users.setdefault(str(claim), []).append(str(meta(d).get("name") or ""))
+                    users.setdefault(str(claim), []).append(str(meta(cm).get("name") or ""))
         out = []
         for c in claims:
             ann, name = annotations(c), str(meta(c).get("name") or "")
@@ -371,30 +419,19 @@ class KubeRuntime(Runtime):
                                                      "digest": part["digest"]}
         volumes = {v["name"]: {"sid": v["sid"], "used": bool(v["used_by"])} for v in self.volumes() if v["sid"] == sid}
         nets = [s["network"] for s in self.segments() if s.get("sid") == sid]
-        return {"images": images, "containers": containers, "volumes": volumes, "networks": sorted(nets)}
+        return {"images": images, "containers": containers, "volumes": volumes, "networks": sorted(nets),
+                "namespace": self.namespace, "storage_class": self.settings.storage_class,
+                "size": str(self.settings.sizes.get(sid) or "")}
 
     def has_image(self, pin: ImagePin) -> bool:
         return any(n.endswith("@" + pin.digest) for n in self.cluster.images)
 
     def state(self, container: str) -> dict | None:
-        name, previous = split(container)
-        d = self._get("deployment", name)
-        if d is None:
+        cm = self._get("configmap", container)
+        if cm is None or not is_liminal(cm):
             return None
-        ann = annotations(d)
-        if previous:
-            if PREVIOUS not in ann:
-                return None
-            image = ann.get(PREVIOUS_IMAGE, "")
-            return {"name": "", "container": container, "role": "previous", "state": "exited", "exit": 0, "health": "",
-                    "image": image.split("@", 1)[0], "digest": image.split("@", 1)[1] if "@" in image else "",
-                    "since": ""}
-        if ann.get(VACANT) == "true":
-            return None
-        part = (meta(d).get("labels") or {}).get(PART, "")
-        svc = (meta(d).get("labels") or {}).get(SERVICE, "")
-        pods = self._items("pods", f"{selector()},{SERVICE}={svc},{PART}={part}")
-        return self._row(d, [p for p in pods if not meta(p).get("deletionTimestamp")])
+        pod = None if split(container)[1] else self._get("pod", container)
+        return self._row(cm, pod)
 
     def segments(self) -> list[dict]:
         policies = self._items("networkpolicies", selector(kind="segment"))
@@ -419,7 +456,7 @@ class KubeRuntime(Runtime):
 
     def _liminal_services(self) -> list[dict]:
         if self._services is None:
-            self._services = self._items("services", selector(kind="service"))
+            self._services = self._items("services", selector(kind="port"))
         return self._services
 
     def _published(self, port: int) -> tuple[str, int]:
@@ -469,11 +506,13 @@ class KubeRuntime(Runtime):
             if annotations(found).get("liminal.service") != sid:
                 raise Refusal(f"a claim named {name} is there and is not {sid}'s: nothing is made over it")
             return False
-        self.apply([self._namespace(), {
-            "apiVersion": "v1", "kind": "PersistentVolumeClaim",
-            "metadata": {"name": name, "namespace": NS, "labels": klabels(sid, "volume"),
-                         "annotations": labelled(labels)},
-            "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": CLAIM}}}}])
+        size = str(self.settings.sizes.get(sid) or "")
+        if not SIZE.match(size):
+            raise Refusal(f"set the claim size of {sid} for {self.context} on its page first")
+        self.apply([{"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                     "metadata": self._meta(name, sid, "volume", ann=labelled(labels)),
+                     "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": self.settings.storage_class,
+                              "resources": {"requests": {"storage": size}}}}])
         return True
 
     def make_network(self, name: str, grant: Mapping, labels: Mapping) -> bool:
@@ -485,16 +524,14 @@ class KubeRuntime(Runtime):
             return False
         ann = {**labelled(labels), SUBNET: str(grant.get("subnet") or "")}
         own = {"matchLabels": {SERVICE: flat(sid)}}
-        self.apply([self._namespace(), {
-            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
-            "metadata": {"name": name, "namespace": NS, "labels": klabels(sid, "segment"), "annotations": ann},
-            "spec": {"podSelector": own, "policyTypes": ["Ingress"], "ingress": [{"from": [{"podSelector": own}]}]}}])
+        self.apply([{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                     "metadata": self._meta(name, sid, "segment", ann=ann),
+                     "spec": {"podSelector": own, "policyTypes": ["Ingress"],
+                              "ingress": [{"from": [{"podSelector": own}]}]}}])
         return True
 
-    def _deployment(self, c: Create, sid: str) -> dict:
+    def _pod(self, c: Create, sid: str, ann: Mapping) -> dict:
         part = c.part
-        ann = labelled(c.labels)
-        labels = klabels(sid, "service", part.name)
         env = [{"name": k, "value": str(v)} for k, v in c.env.items()]
         env += [{"name": k, "valueFrom": {"secretKeyRef": {"name": c.name, "key": k}}} for k in c.secret_env]
         limits = {"memory": str(part.memory)}
@@ -517,56 +554,54 @@ class KubeRuntime(Runtime):
             check = ({"httpGet": {"path": h.path, "port": port.container}} if h.path
                      else {"tcpSocket": {"port": port.container}})
             container["readinessProbe"] = {**check, "periodSeconds": 5, "failureThreshold": 3}
-        pod = {"automountServiceAccountToken": False, "enableServiceLinks": False,
-               "terminationGracePeriodSeconds": int(part.stop_s), "nodeSelector": {"kubernetes.io/os": "linux"},
-               "hostname": c.hostname or part.name, "containers": [container], "volumes": volumes}
+        spec = {"restartPolicy": "Never", "automountServiceAccountToken": False, "enableServiceLinks": False,
+                "terminationGracePeriodSeconds": int(part.stop_s), "nodeSelector": {"kubernetes.io/os": "linux"},
+                "hostname": c.hostname or part.name, "containers": [container], "volumes": volumes}
         owner = next((v.owner for v in part.volumes if v.owner is not None), None)
         if owner is not None:
-            pod["securityContext"] = {"fsGroup": int(owner)}
-        return {"apiVersion": "apps/v1", "kind": "Deployment",
-                "metadata": {"name": c.name, "namespace": NS, "labels": labels,
-                             "annotations": {k: ann[k] for k in ("liminal.service", "liminal.platform") if k in ann}},
-                "spec": {"replicas": 0, "revisionHistoryLimit": 10, "strategy": {"type": "Recreate"},
-                         "selector": {"matchLabels": {SERVICE: flat(sid), PART: part.name}},
-                         "template": {"metadata": {"labels": labels, "annotations": ann}, "spec": pod}}}
+            spec["securityContext"] = {"fsGroup": int(owner)}
+        return {"apiVersion": "v1", "kind": "Pod", "metadata": self._meta(c.name, sid, "service", part.name, ann),
+                "spec": spec}
 
     def create(self, c: Create) -> None:
+        """The part made, not started: its ConfigMap (the Pod's, Service's and ports' policy's manifests), its Secret,
+        Service and policy. No Pod yet: Start makes it."""
         sid = str(c.labels.get("liminal.service") or "")
-        was = self._get("deployment", c.name)
-        if was is not None and annotations(was).get(VACANT) != "true":
-            raise KubeFailed(f'deployments.apps "{c.name}" already exists')
-        labels = klabels(sid, "service", c.part.name)
-        items = [self._namespace()]
+        was = self._get("configmap", c.name)
+        if was is not None:
+            raise KubeFailed(f'configmaps "{c.name}" already exists')
+        ann = labelled(c.labels)
+        sel = {SERVICE: flat(sid), PART: c.part.name}
+        service = policy = None
+        if c.ports:
+            service = {"apiVersion": "v1", "kind": "Service", "metadata": self._meta(c.name, sid, "port", c.part.name),
+                       "spec": {"type": "NodePort" if self.cluster.balancer == "none" else "LoadBalancer",
+                                "selector": sel,
+                                "ports": [{"name": p.name, "port": p.host, "targetPort": p.container,
+                                           "protocol": p.protocol.upper()} for p in c.ports]}}
+            policy = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                      "metadata": self._meta(c.name, sid, "port", c.part.name),
+                      "spec": {"podSelector": {"matchLabels": sel}, "policyTypes": ["Ingress"],
+                               "ingress": [{"ports": [{"port": p.container, "protocol": p.protocol.upper()}
+                                                      for p in c.ports]}]}}
+        items = []
         if c.secret_env:
             items.append({"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
-                          "metadata": {"name": c.name, "namespace": NS, "labels": labels,
-                                       "annotations": {"liminal.service": sid}},
+                          "metadata": self._meta(c.name, sid, "port", c.part.name),
                           "stringData": {k: str(v) for k, v in c.secret_env.items()}})
-        if c.ports:
-            balancer = "NodePort" if self.cluster.balancer == "none" else "LoadBalancer"
-            items.append({"apiVersion": "v1", "kind": "Service",
-                          "metadata": {"name": c.name, "namespace": NS, "labels": labels,
-                                       "annotations": {"liminal.service": sid}},
-                          "spec": {"type": balancer, "selector": {SERVICE: flat(sid), PART: c.part.name},
-                                   "ports": [{"name": p.name, "port": p.host, "targetPort": p.container,
-                                              "protocol": p.protocol.upper()} for p in c.ports]}})
-            items.append({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
-                          "metadata": {"name": c.name, "namespace": NS, "labels": labels,
-                                       "annotations": {"liminal.service": sid}},
-                          "spec": {"podSelector": {"matchLabels": {SERVICE: flat(sid), PART: c.part.name}},
-                                   "policyTypes": ["Ingress"],
-                                   "ingress": [{"ports": [{"port": p.container, "protocol": p.protocol.upper()}
-                                                          for p in c.ports]}]}})
-        items.append(self._deployment(c, sid))
+        items += [x for x in (service, policy) if x]
+        items.append({"apiVersion": "v1", "kind": "ConfigMap", "metadata": self._meta(c.name, sid, "service",
+                                                                                      c.part.name, ann),
+                      "data": {"pod": json.dumps(self._pod(c, sid, ann), sort_keys=True),
+                               "service": json.dumps(service, sort_keys=True) if service else "",
+                               "policy": json.dumps(policy, sort_keys=True) if policy else ""}})
         self.apply(items)
-        if was is not None:
-            self._annotate(c.name, **{VACANT: None})
 
-    def _template_of(self, name: str) -> dict:
-        d = self._get("deployment", name)
-        if d is None:
-            raise KubeFailed(f'deployments.apps "{name}" not found')
-        return d
+    def _part(self, name: str) -> dict:
+        cm = self._get("configmap", name)
+        if cm is None or not is_liminal(cm):
+            raise KubeFailed(f'configmaps "{name}" not found')
+        return cm
 
     def _copy_pod(self, name: str, image: str, mounts: list[tuple[str, str, bool]], owner, command: list[str],
                   kind: str, sid: str, extra_volumes=()) -> dict:
@@ -585,24 +620,25 @@ class KubeRuntime(Runtime):
         if owner is not None:
             spec["securityContext"] = {"runAsUser": int(owner), "runAsGroup": int(owner), "fsGroup": int(owner)}
         return {"apiVersion": "v1", "kind": "Pod",
-                "metadata": {"name": name, "namespace": NS, "labels": klabels(sid, kind) if sid else
-                             {MANAGED[0]: MANAGED[1], KIND: kind}},
+                "metadata": {"name": name, "namespace": self.namespace,
+                             "labels": klabels(sid, kind) if sid else {MANAGED[0]: MANAGED[1], KIND: kind}},
                 "spec": spec}
 
     def _drop_pod(self, name: str) -> None:
         self.run("delete", "pod", name, "--ignore-not-found", change=True, timeout=CHANGE_S, check=False)
 
+    def _mounts(self, cm: Mapping, ro: bool = False) -> list[tuple[str, str, bool]]:
+        spec = self._manifest(cm).get("spec") or {}
+        claims = {v["name"]: v["persistentVolumeClaim"]["claimName"] for v in spec.get("volumes") or []
+                  if v.get("persistentVolumeClaim")}
+        return [(claims[m["name"]], m["mountPath"], ro) for m in (spec.get("containers") or [{}])[0].get(
+            "volumeMounts") or [] if m.get("name") in claims]
+
     def seed(self, container: str, seeds, line) -> None:
         """Each (path inside the container, seed, the volume's owner uid or None) written by a pod of the service's own
         image, run as that owner, from a ConfigMap, never over a file already there; both deleted after."""
-        d = self._template_of(container)
-        pod = template(d).get("spec") or {}
-        sid = annotations(d).get("liminal.service") or (template(d).get("metadata", {}).get("annotations") or {}).get(
-            "liminal.service", "")
-        claims = {v["name"]: v["persistentVolumeClaim"]["claimName"] for v in pod.get("volumes") or []
-                  if v.get("persistentVolumeClaim")}
-        mounts = [(claims[m["name"]], m["mountPath"], False) for m in (pod.get("containers") or [{}])[0].get(
-            "volumeMounts") or [] if m.get("name") in claims]
+        cm = self._part(container)
+        sid = annotations(cm).get("liminal.service", "")
         data, script = {}, ["set -e"]
         for i, (path, s, _owner) in enumerate(seeds):
             key = f"s{i}"
@@ -612,20 +648,21 @@ class KubeRuntime(Runtime):
             script.append(f"if [ ! -e {dst} ]; then mkdir -p {folder} && cp /liminal-seeds/{key} {dst} && "
                           f"chmod {s.mode:o} {dst}; fi")
         owner = next((o for _, _, o in seeds if o is not None), None)
-        name, cm = f"{container}-seed", f"{container}-seeds"
+        name, seeds_map = f"{container}-seed", f"{container}-seeds"
         config = {"apiVersion": "v1", "kind": "ConfigMap",
-                  "metadata": {"name": cm, "namespace": NS, "labels": klabels(sid, "seed")}, "data": data}
-        volume = {"name": "liminal-seeds", "configMap": {"name": cm}}
+                  "metadata": {"name": seeds_map, "namespace": self.namespace, "labels": klabels(sid, "seed")},
+                  "data": data}
+        volume = {"name": "liminal-seeds", "configMap": {"name": seeds_map}}
         try:
-            self.apply([config, self._copy_pod(name, image_of(d), mounts, owner, ["sh", "-c", "\n".join(script)],
-                                               "seed", sid, extra_volumes=(("liminal-seeds", "/liminal-seeds",
-                                                                            volume),))])
+            self.apply([config, self._copy_pod(name, self._image(cm), self._mounts(cm), owner,
+                                               ["sh", "-c", "\n".join(script)], "seed", sid,
+                                               extra_volumes=(("liminal-seeds", "/liminal-seeds", volume),))])
             self.run("wait", "--for=jsonpath={.status.phase}=Succeeded", f"pod/{name}", f"--timeout={WAIT_S}s",
                      change=True, timeout=WAIT_S + 30)
             line(f"{len(seeds)} seed{'s' if len(seeds) != 1 else ''} written by {name}")
         finally:
             self._drop_pod(name)
-            self.run("delete", "configmap", cm, "--ignore-not-found", change=True, timeout=CHANGE_S, check=False)
+            self.run("delete", "configmap", seeds_map, "--ignore-not-found", change=True, timeout=CHANGE_S, check=False)
 
     def _retain(self, claim: str) -> None:
         pvc = self._get("persistentvolumeclaim", claim)
@@ -638,80 +675,57 @@ class KubeRuntime(Runtime):
                      '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}', ns=False, change=True, timeout=CHANGE_S)
 
     def start(self, container: str) -> None:
-        """Scaled to 1; then each of its claims waited for until bound and its volume set to Retain."""
-        name, _ = split(container)
-        d = self._template_of(name)
-        self._scale(name, 1)
-        for v in (template(d).get("spec") or {}).get("volumes") or []:
-            claim = (v.get("persistentVolumeClaim") or {}).get("claimName")
-            if claim:
-                self.run("wait", "--for=jsonpath={.status.phase}=Bound", f"pvc/{claim}", f"--timeout={WAIT_S}s",
-                         change=True, timeout=WAIT_S + 30)
-                self._retain(claim)
+        """Its Pod made from its ConfigMap (one that ended before is deleted first: never two), with its Service and
+        its ports' policy; then each of its claims waited for until bound and its volume set to Retain."""
+        name, previous = split(container)
+        if previous:
+            raise Refusal(f"{container} is kept for a rollback: it is named back before it starts")
+        cm = self._part(name)
+        if self._get("pod", name) is not None:
+            self._drop_pod(name)
+        items = [self._manifest(cm, k) for k in ("service", "policy") if self._manifest(cm, k)]
+        self.apply(items + [self._manifest(cm, "pod")])
+        for claim, _, _ in self._mounts(cm):
+            self.run("wait", "--for=jsonpath={.status.phase}=Bound", f"pvc/{claim}", f"--timeout={WAIT_S}s",
+                     change=True, timeout=WAIT_S + 30)
+            self._retain(claim)
 
     def stop(self, container: str, seconds: int) -> None:
-        """Scaled to 0, its pods waited for until gone (each is given its terminationGracePeriodSeconds)."""
+        """Its Pod deleted, given `seconds` to end on its own (kubectl waits until it is gone); its ConfigMap stays."""
         name, previous = split(container)
         if previous:
             return
-        d = self._template_of(name)
-        self._scale(name, 0)
-        labels = meta(d).get("labels") or {}
-        pods = self._items("pods", f"{selector()},{SERVICE}={labels.get(SERVICE, '')},{PART}={labels.get(PART, '')}")
-        names = [f"pod/{meta(p).get('name')}" for p in pods]
-        if names:
-            self.run("wait", "--for=delete", *names, f"--timeout={int(seconds) + 30}s", change=True,
-                     timeout=float(seconds) + 60)
+        self.run("delete", "pod", name, f"--grace-period={int(seconds)}", "--ignore-not-found", change=True,
+                 timeout=float(seconds) + 60)
 
     def rename(self, container: str, new: str) -> None:
-        """The interface's rename, as revisions: the current one kept as …-previous (its revision marked, its name
-        vacant), or the previous one named back (`kubectl rollout undo --to-revision`)."""
+        """The part kept as …-previous, or named back, as Docker renames a container: its ConfigMap given the new name
+        (its Pod's manifest named so), the old one deleted. Its Service, Secret and policy stay the part's."""
         a, was_prev = split(container)
         b, to_prev = split(new)
         if a != b or was_prev == to_prev:
             raise Refusal(f"{container} is renamed to its own …-previous or back alone, not to {new}")
-        d = self._template_of(a)
-        ann = annotations(d)
-        if to_prev:
-            self._annotate(a, **{PREVIOUS: ann.get(REVISION, "1"), PREVIOUS_IMAGE: image_of(d), VACANT: "true"})
-            return
-        if PREVIOUS not in ann:
-            raise KubeFailed(f"{a} keeps no previous revision")
-        if ann.get(REVISION) != ann[PREVIOUS]:
-            self.run("rollout", "undo", f"deployment/{a}", f"--to-revision={ann[PREVIOUS]}", change=True,
-                     timeout=CHANGE_S)
-        self._annotate(a, **{PREVIOUS: None, PREVIOUS_IMAGE: None, VACANT: None})
-
-    def _delete_part(self, name: str) -> None:
-        self.run("delete", f"deployment/{name}", f"service/{name}", f"secret/{name}", f"networkpolicy/{name}",
-                 "--ignore-not-found", change=True, timeout=CHANGE_S)
-        self._services = None
+        cm = self._part(container)
+        if self._get("configmap", new) is not None:
+            raise KubeFailed(f'configmaps "{new}" already exists')
+        pod = self._manifest(cm)
+        pod["metadata"]["name"] = b
+        moved = {"apiVersion": "v1", "kind": "ConfigMap",
+                 "metadata": {"name": new, "namespace": self.namespace, "labels": dict(meta(cm).get("labels") or {}),
+                              "annotations": annotations(cm)},
+                 "data": {**(cm.get("data") or {}), "pod": json.dumps(pod, sort_keys=True)}}
+        self.apply([moved])
+        self._delete(f"configmap/{container}")
 
     def remove(self, container: str) -> None:
-        """A part's Deployment, Service, Secret and NetworkPolicy; never a claim. While a previous revision is kept, the
-        current name is only vacated (scaled to 0), and the previous one forgotten while the current one stays."""
+        """The part (its Pod and its ConfigMap); never a claim. Its Service, Secret and ports' policy go with the last
+        of its current and previous ConfigMaps."""
         name, previous = split(container)
-        d = self._get("deployment", name)
-        if d is None:
-            if previous:
-                return
-            raise KubeFailed(f'deployments.apps "{name}" not found')
-        ann = annotations(d)
-        kept, vacant = PREVIOUS in ann, ann.get(VACANT) == "true"
-        if previous:
-            if not kept:
-                return
-            if vacant:
-                self._delete_part(name)
-            else:
-                self._annotate(name, **{PREVIOUS: None, PREVIOUS_IMAGE: None})
-            return
-        if kept:
-            if not vacant:
-                self._scale(name, 0)
-                self._annotate(name, **{VACANT: "true"})
-            return
-        self._delete_part(name)
+        other = name if previous else name + SUFFIX
+        targets = [f"configmap/{container}"] + ([] if previous else [f"pod/{name}"])
+        if self._get("configmap", other) is None:
+            targets += [f"service/{name}", f"secret/{name}", f"networkpolicy/{name}"]
+        self._delete(*targets)
 
     def drop_volumes(self, names) -> None:
         """Each claim deleted, its volume set to Delete first, so that its provisioner deletes its files with it."""
@@ -771,34 +785,32 @@ class KubeRuntime(Runtime):
         return len(raw)
 
     def logs(self, container: str, lines: int) -> list[str]:
+        """Its Pod's last lines, running or ended (a crashed one stays, so its last words are read); none once it was
+        stopped (its Pod deleted)."""
         name, _ = split(container)
-        d = self._get("deployment", name)
-        if d is None:
+        cm = self._get("configmap", name)
+        if cm is None:
             return []
-        part = (meta(d).get("labels") or {}).get(PART, "")
-        code, out, err = self.run("logs", f"deployment/{name}", "-c", part, "--tail", str(int(lines)), "--timestamps",
-                                  check=False)
+        part = annotations(cm).get("liminal.part", "")
+        code, out, _ = self.run("logs", f"pod/{name}", "-c", part, "--tail", str(int(lines)), "--timestamps",
+                                check=False)
         if code != 0:
-            return [f"no pod of {name} runs now: a stopped service's log goes with its pod"]
+            return [f"no pod of {name} now: a stopped service's log goes with its pod"]
         return log_lines(str(out or ""))
 
     def read(self, container: str, path: str, most: int) -> bytes:
         name, _ = split(container)
-        d = self._template_of(name)
+        cm = self._part(name)
         st = self.state(container) or {}
-        part = (meta(d).get("labels") or {}).get(PART, "")
+        part = annotations(cm).get("liminal.part", "")
         if st.get("state") == "running":
-            _, out, _ = self.run("exec", f"deployment/{name}", "-c", part, "--", "cat", path, binary=True)
+            _, out, _ = self.run("exec", f"pod/{name}", "-c", part, "--", "cat", path, binary=True)
             return bytes(out or b"")[:most]
-        pod = template(d).get("spec") or {}
-        claims = {v["name"]: v["persistentVolumeClaim"]["claimName"] for v in pod.get("volumes") or []
-                  if v.get("persistentVolumeClaim")}
-        for m in (pod.get("containers") or [{}])[0].get("volumeMounts") or []:
-            root = str(m.get("mountPath") or "").rstrip("/")
-            if m.get("name") in claims and path.startswith(root + "/"):
+        for claim, root, _ in self._mounts(cm):
+            root = root.rstrip("/")
+            if path.startswith(root + "/"):
                 rel = path[len(root) + 1:]
-                got = self._with_copy(claims[m["name"]], image_of(d), True, lambda p: self.run(
+                got = self._with_copy(claim, self._image(cm), True, lambda p: self.run(
                     "exec", p, "--", "cat", f"/v/{rel}", binary=True)[1])
                 return bytes(got or b"")[:most]
         raise KubeFailed(f"{path} is in no claim of {name}")
-

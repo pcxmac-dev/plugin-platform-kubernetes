@@ -10,10 +10,12 @@ deployment scaled or its rollout restarted, a pod deleted, a pod's last log line
 Since 0.3.0 it hosts Liminal's services (liminal-libs 1.93.0's ContainerHost, the one "run a service" interface) on the
 clusters of this machine (a context whose server is a loopback address or kubernetes.docker.internal, or a kubectl inside
 a running Liminal distribution: k3s): a service plugin's plan, in Kubernetes' own words, approved on the page; a grant
-once per service plugin and context; objects applied as JSON on standard input in the namespace `liminal` (services.py:
-a Deployment per part at replicas 0 or 1, Recreate, by digest; a LoadBalancer Service, else a NodePort said as
-"differs"; a Secret for its secrets; claims kept, Retain; a NetworkPolicy per service); its "page" services scaled to 0
-with the platform and when it is turned off. A cluster on another machine is "not here".
+once per service plugin and context; the namespace, the storage class and each service's claim size set by you on its
+page for each context first (kept through the login: nothing of the cluster's is guessed, no namespace made but on your
+second confirmation); objects applied as JSON on standard input (services.py: a bare Pod per part, restartPolicy Never,
+by digest, its manifest kept in a ConfigMap while stopped; a LoadBalancer Service, else a NodePort said as "differs";
+a Secret for its secrets; claims kept, Retain; a NetworkPolicy per service); its "page" services stopped with the
+platform and when it is turned off. A cluster on another machine is "not here".
 
 A kubectl inside WSL is looked for, and asked, only while WSL lists its distribution running (a `wsl -d` boots a stopped
 one, and a look never starts it); one in a distribution that is not Liminal's own never. Nothing runs on its own: the
@@ -39,6 +41,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
+from liminal_libs.instances import Store
 from liminal_libs.machines.containerhost import ContainerHost, Outside
 from liminal_libs.machines.containers import Target
 from liminal_libs.machines.plugin import liminal_scoped
@@ -47,7 +50,7 @@ from liminal_libs.machines.wsl import WslDistribution
 from . import apis as cards
 from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, contexts_of, deployment_view, local_time, log_lines,
                       moment, node_view, pod_view, service_run, service_view, span, version_of, words)
-from .services import NS, Cluster, KubeRuntime, is_here
+from .services import ANOTHERS, SIZE, Cluster, KubeRuntime, Settings, is_here, others_in
 
 __version__ = "0.3.0"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
@@ -204,10 +207,12 @@ class KubernetesPlugin(ContainerHost):
     ICON = "kubernetes"  # Kubernetes' helm (liminal-libs 1.33.0's icons.js)
     SECTION = "virtualization"  # drawn under the platform's Virtualization plugins (liminal-platform 0.26.0)
     RUNTIME = "kubernetes"
-    HOOKS = (*ContainerHost.HOOKS, "choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs")
+    HOOKS = (*ContainerHost.HOOKS, "choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs",
+             "set_cluster", "set_claim_size")
     READ_HOOKS = ("refresh", "logs")  # its own reads, declared (0.3.0) beside the base's
     # its own changes, from its page alone (0.3.0; the networking design's §8.1, N1 a): no other plugin asks them
-    PAGE_ONLY_HOOKS = ("choose_context", "choose_namespace", "scale", "restart", "delete_pod")
+    PAGE_ONLY_HOOKS = ("choose_context", "choose_namespace", "scale", "restart", "delete_pod", "set_cluster",
+                       "set_claim_size")
 
     def __init__(self, machines=None, runner=None, which=None, clock=None, wall=None, service_runner=None,
                  outside: Outside | None = None):
@@ -394,8 +399,8 @@ class KubernetesPlugin(ContainerHost):
         out["tables"] = self._tables(r, shown)
         out["forms"] = self._forms(r, shown) if shown is not None and shown.answering and r.listing else []
         services = self.service_status()  # 0.3.0: Liminal's services, the plans waiting, the service plugins, kept data
-        out["tables"] += services.get("tables") or []
-        out["forms"] += services.get("forms") or []
+        out["tables"] += (services.get("tables") or []) + [self._settings_table(r)]
+        out["forms"] += (services.get("forms") or []) + self._settings_forms(r)
         out["actions"] = [{"hook": "refresh", "args": [], "title": "Read again",
                            "note": f"asks every context's cluster again now (what was read is kept {READ_S:g} s)"}]
         trouble = [f"{shown.key}'s {kind} could not be read: {why}" for kind, why in (r.listing.problems.items() if r.listing else ())]
@@ -694,12 +699,7 @@ class KubernetesPlugin(ContainerHost):
         if not 0 <= n <= MAX_REPLICAS:
             raise ValueError(f"a deployment is scaled to 0 to {MAX_REPLICAS} replicas from here, not {n}")
         c = self._target(context)
-        d = self._get(c, ns, "deployment", name)
-        sid = service_of(d)
-        if sid and n > 1:  # 0.3.0: a service's Deployment runs one pod or none (Recreate, on its own claims)
-            raise Refusal(f"{ns}/{name} is Liminal's service {sid}: it runs one pod or none, never {n} (Start and Stop "
-                          f"on {sid.split('/', 1)[0]}'s page)")
-        was = deployment_view(d)["wanted"]
+        was = deployment_view(self._get(c, ns, "deployment", name))["wanted"]
         if was == n:
             return {"said": f"{ns}/{name} wants {plural(n, 'replica')} already in {c.key}", "lines": [], "ok": True}
         try:
@@ -726,7 +726,12 @@ class KubernetesPlugin(ContainerHost):
         accepted (`gone`)."""
         ns, name = self._ref(pod, "pod")
         c = self._target(context)
-        p = pod_view(self._get(c, ns, "pod", name))
+        raw = self._get(c, ns, "pod", name)
+        sid = service_of(raw)
+        if sid:  # 0.3.0: a service's Pod is stopped on its owner's page (nothing makes it again: restartPolicy Never)
+            raise Refusal(f"{ns}/{name} is the Pod of Liminal's service {sid}: stop it on {sid.split('/', 1)[0]}'s page "
+                          "(its Stop… keeps its data and says what stays)")
+        p = pod_view(raw)
         if not p["owned"] and not yes(gone):
             raise Refusal(f"{ns}/{name} has no controller: deleted, nothing makes it again", accept="gone")
         try:
@@ -867,22 +872,166 @@ class KubernetesPlugin(ContainerHost):
         if cluster is None:
             raise Refusal(f"{target.id}: {why}")
         kc = replace(k, service=self._service_command)
-        return KubeRuntime(kc.call, c.name, cluster, wsl=k.distribution, where_data=target.where_data)
+        return KubeRuntime(kc.call, c.name, cluster, self.settings_of(target.id), wsl=k.distribution,
+                           where_data=target.where_data)
 
     def service_reads_wanted(self) -> bool:
         """Whether its page reads its clusters' services now: once a service plugin asked, a grant was made, a plan or a
         work is held, or the shown context's deployments include one of Liminal's services; otherwise its page asks
         nothing more than before 0.3.0."""
-        if self._svc.plans.waiting() or self._svc.works.all() or self._svc.askers or self.grants():
+        if self._svc.plans.waiting() or self._svc.works.all() or self._svc.askers or self.grants() or self._settings():
             return True
         r = self._read()
-        return r.listing is not None and any(service_of(d) for d in r.listing.of("deployments"))
+        return r.listing is not None and any(service_of(p) for p in r.listing.of("pods"))
 
     def _kept_secret_words(self, t: Target, spec) -> str:
         names = ", ".join(f"{s.variable} (as {s.env})" for s in spec.secrets())
-        return (f"{names}: kept in a Secret in the namespace {NS} of {t.id}, which lives in the cluster's datastore "
+        return (f"{names}: kept in a Secret in the namespace {self.settings_of(t.id).namespace or '?'} of {t.id}, "
+                "which lives in the cluster's datastore "
                 "(k3s' is not encrypted unless it was set up with secrets encryption): anyone who may read Secrets "
                 "there can read it; it is handed to the container by environment alone")
+
+    # -- what you set for each cluster (0.3.0; the user, 2026-11-25: "user has to define these things before creating
+    # instances"): the namespace, the storage class, each service's claim size, kept through the login ------------------
+    @property
+    def KEEPS(self):  # noqa: N802 - read as a declared word
+        return (*ContainerHost.KEEPS.fget(self),
+                (self._settings_var(), "each cluster's namespace, storage class and services' claim sizes"))
+
+    def _settings_var(self) -> str:
+        return f"{self.name.upper()}_CLUSTERS"
+
+    def _settings(self) -> dict:
+        try:
+            data = json.loads(Store(self._settings_var(), lambda: self.login).text() or "{}")
+        except Exception:  # noqa: BLE001 - nothing kept, or not readable: nothing set
+            return {}
+        return {str(k): v for k, v in dict(data.get("contexts") or {}).items() if isinstance(v, dict)}
+
+    def settings_of(self, key: str) -> Settings:
+        """What you set for a context: nothing of it is guessed."""
+        s = self._settings().get(str(key)) or {}
+        sizes = {str(k): str(v) for k, v in dict(s.get("sizes") or {}).items()}
+        return Settings(str(s.get("namespace") or ""), str(s.get("storage_class") or ""), sizes)
+
+    def _put_settings(self, key: str, **changed) -> str:
+        allof = self._settings()
+        now = dict(allof.get(key) or {})
+        now.update(changed)
+        allof[key] = now
+        return Store(self._settings_var(), lambda: self.login).put(json.dumps({"v": 1, "contexts": allof},
+                                                                               sort_keys=True))
+
+    def _kube(self, c: Context, *args, timeout: float = 60):
+        k = replace(c.kubectl, service=self._service_command)
+        code, out, err = k.call(f"--context={c.name}", CHANGE if args[:1] == ("create",) else READ, *args,
+                                timeout=timeout)
+        return code, str(out or ""), str(err or "")
+
+    def set_cluster(self, context, namespace, storage_class, create=False) -> dict:
+        """The namespace and the storage class Liminal's services use on a cluster of this machine, from the page alone
+        (kept through the login). A namespace that is not there is made only once accepted (`create`); one that holds
+        objects that are not Liminal's is refused (never shared: the stricter path); a storage class that is not there
+        is refused. Changed only while no service or claim of Liminal's is in the one set before."""
+        ns = str(namespace if namespace is not None else "").strip()
+        sc = str(storage_class if storage_class is not None else "").strip()
+        if not LABEL.match(ns):
+            raise Refusal(f"not a namespace's name: {ns[:64]!r}")
+        if not SUBDOMAIN.match(sc):
+            raise Refusal(f"not a storage class's name: {sc[:64]!r}")
+        c = self._target(context)
+        if not is_here(c.server):
+            raise Refusal(f"{c.key}'s server {c.server} is on another machine: a service's data stays on this machine")
+        was = self.settings_of(c.key)
+        if was.namespace and was.namespace != ns:
+            t = next((x for x in self.targets(fresh=True) if x.id == c.key), None)
+            rt = self.runtime_of(t) if t is not None and t.ready else None
+            if rt is not None and (rt.hosted() or rt.volumes()):
+                raise Refusal(f"{was.namespace} holds Liminal's services or their data on {c.key}: remove them and "
+                              "delete their data before naming another namespace")
+        code, _, err = self._kube(c, "get", "storageclass", sc, "-o", "json")
+        if code != 0:
+            raise Refusal(f"{c.key} has no storage class {sc}: {words(KubeError(err)) if err else 'not found'}")
+        code, _, err = self._kube(c, "get", "namespace", ns, "-o", "json")
+        lines = []
+        if code != 0:
+            if "notfound" not in err.lower().replace(" ", "") and "not found" not in err.lower():
+                raise Refusal(f"{c.key}'s namespaces cannot be read: {words(KubeError(err))}")
+            if not yes(create):
+                raise Refusal(f"{c.key} has no namespace {ns}: it is made for Liminal's services alone (kubectl create "
+                              "namespace), and never deleted by it", accept="create")
+            code, out, err = self._kube(c, "create", "namespace", ns)
+            if code != 0:
+                raise Refusal(f"{ns} could not be made: {words(KubeError(err))}")
+            lines.append(out.strip() or f"namespace/{ns} created")
+        else:
+            code, out, err = self._kube(c, "-n", ns, "get", ANOTHERS, "-o", "json")
+            if code != 0:
+                raise Refusal(f"what {ns} holds cannot be read: {words(KubeError(err))}")
+            others = others_in(list(json.loads(out or "{}").get("items") or []))
+            if others:
+                raise Refusal(f"{ns} holds what is not Liminal's ({', '.join(others[:4])}"
+                              + (f" and {len(others) - 4} more" if len(others) > 4 else "") + "): a service is never "
+                              "put beside another's objects: name one of its own, or a new one")
+        lines.append(self._put_settings(c.key, namespace=ns, storage_class=sc))
+        self.forget_targets()
+        return {"said": f"Liminal's services on {c.key} go in the namespace {ns}, their claims of the storage class {sc}",
+                "ok": True, "lines": lines}
+
+    def set_claim_size(self, context, service, size) -> dict:
+        """The size each claim of a service asks for on a cluster ("20Gi"), from the page alone (kept through the login):
+        a claim is never made before it is set. A claim made already keeps the size it asked for."""
+        from liminal_libs.machines.containers import split_sid
+
+        sid = str(service or "").strip()
+        split_sid(sid)
+        n = str(size or "").strip()
+        if not SIZE.match(n):
+            raise Refusal(f"a claim's size is a whole number of Mi, Gi or Ti (20Gi), not {n[:20]!r}")
+        c = self._target(context)
+        sizes = dict(self.settings_of(c.key).sizes)
+        sizes[sid] = n
+        where = self._put_settings(c.key, sizes=sizes)
+        return {"said": f"each claim of {sid} on {c.key} asks for {n} from now on", "ok": True, "lines": [where]}
+
+    def _settings_table(self, r: Reading) -> dict:
+        rows = []
+        for c in r.contexts:
+            if not is_here(c.server):
+                continue
+            s = self.settings_of(c.key)
+            rows.append([c.key, s.namespace or "not set", s.storage_class or "not set",
+                         ", ".join(f"{k}: {v}" for k, v in sorted(s.sizes.items())) or "none set",
+                         {"form": "cluster", "title": "Set…", "values": {"context": c.key, "namespace": s.namespace,
+                                                                         "storage_class": s.storage_class}},
+                         {"form": "claim_size", "title": "Claim size…", "values": {"context": c.key}}])
+        return {"title": "Clusters for services", "rows": rows, "empty": "No cluster of this machine is known.",
+                "note": ("Yours to set before any service is planned on a cluster: its namespace (one of Liminal's alone; "
+                         "made only on your second confirmation), its storage class, and each service's claim size."),
+                "columns": [{"title": "Context"}, {"title": "Namespace"}, {"title": "Storage class"},
+                            {"title": "Claim sizes"}, {"title": "Set"}, {"title": "Size"}]}
+
+    def _settings_forms(self, r: Reading) -> list[dict]:
+        keys = [c.key for c in r.contexts if is_here(c.server)]
+        if not keys:
+            return []
+        pick = {"name": "context", "label": "Context", "type": "choice", "value": keys[0],
+                "choices": [{"value": k, "title": k} for k in keys]}
+        return [
+            {"id": "cluster", "hook": "set_cluster", "title": "Set a cluster's namespace and storage class",
+             "fields": [pick, {"name": "namespace", "label": "Namespace", "type": "text", "required": True},
+                        {"name": "storage_class", "label": "Storage class", "type": "text", "required": True},
+                        {"name": "create", "type": "accept", "title": "Make the namespace?", "yes": "Make it",
+                         "words": "{namespace} is not there: it is made for Liminal's services alone."}],
+             "confirm": {"title": "Use {namespace} on {context}?",
+                         "words": ("Liminal's services on {context} go in {namespace}, their claims of {storage_class}. A "
+                                   "namespace holding anything that is not Liminal's is refused."), "yes": "Use it"}},
+            {"id": "claim_size", "hook": "set_claim_size", "title": "Set a service's claim size",
+             "fields": [pick, {"name": "service", "label": "Service", "type": "text", "required": True,
+                               "placeholder": "jenkins/ci"},
+                        {"name": "size", "label": "Size", "type": "text", "required": True, "placeholder": "20Gi"}],
+             "confirm": {"title": "Claims of {service} on {context}: {size}?",
+                         "words": "Each claim it makes from now on asks for {size}.", "yes": "Set it"}}]
 
     def _port_holders(self, port: int) -> list[str]:
         """Who listens on `port` of this machine, from its socket table (nothing is sent anywhere): each program in
@@ -897,14 +1046,14 @@ class KubernetesPlugin(ContainerHost):
             return []
 
 
-def service_of(d: dict) -> str:
-    """The Liminal service a Deployment is (its pod template's liminal.service annotation, on a Deployment labelled
-    app.kubernetes.io/managed-by=liminal), "" for none."""
-    m = (d or {}).get("metadata") or {}
-    if (m.get("labels") or {}).get("app.kubernetes.io/managed-by") != "liminal":
+def service_of(o: dict) -> str:
+    """The Liminal service a Pod is (its liminal.service annotation, on a Pod labelled app.kubernetes.io/managed-by=liminal
+    and liminal/kind=service), "" for none."""
+    m = (o or {}).get("metadata") or {}
+    labels = m.get("labels") or {}
+    if labels.get("app.kubernetes.io/managed-by") != "liminal" or labels.get("liminal/kind") != "service":
         return ""
-    t = ((((d or {}).get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations") or {}
-    return str(t.get("liminal.service") or "")
+    return str((m.get("annotations") or {}).get("liminal.service") or "")
 
 
 MACHINE = KubernetesPlugin()

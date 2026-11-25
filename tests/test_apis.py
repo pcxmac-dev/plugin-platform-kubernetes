@@ -19,7 +19,7 @@ TWO = {"auth", "certificate", "config", "plugin", "rollout", "set", "top"}  # co
 VALUED = {"-o", "-n", "-c", "-f", "-l", "-p", "--tail", "--raw"}  # flags that take the next word
 NS_ = "/api/v1/namespaces/{namespace}"
 NET = "/apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies"
-DEPLOYMENT = "/apis/apps/v1/namespaces/{namespace}/deployments/{name}"
+APPS = "/apis/apps/v1/namespaces/{namespace}"
 # what kubectl sends the API server for each command the plugin runs (kubectl's own source for scale and rollout restart:
 # --current-replicas reads the scale subresource and puts it back; a restart patches the template's restartedAt)
 SENDS = {
@@ -27,31 +27,29 @@ SENDS = {
     "get --raw": {"GET /version"},
     "get KIND": {"GET /api/v1/nodes", "GET /api/v1/namespaces", "GET /api/v1/pods", "GET /apis/apps/v1/deployments",
                  "GET /api/v1/services",
-                 # 0.3.0: a service's claims and network policies, by their labels
-                 f"GET {NS_}/persistentvolumeclaims", f"GET {NET}"},
+                 # 0.3.0: a service's parts, claims and policies by their labels; what a namespace you name holds
+                 f"GET {NS_}/configmaps", f"GET {NS_}/secrets", f"GET {NS_}/persistentvolumeclaims", f"GET {NET}",
+                 f"GET {APPS}/statefulsets", f"GET {APPS}/daemonsets", "GET /apis/batch/v1/namespaces/{namespace}/jobs"},
     "get KIND NAME": {"GET /api/v1/namespaces/{namespace}/pods/{name}",
                       "GET /apis/apps/v1/namespaces/{namespace}/deployments/{name}",
-                      f"GET {NS_}/persistentvolumeclaims/{{name}}", "GET /api/v1/persistentvolumes/{name}",
-                      f"GET {NET}/{{name}}"},
+                      f"GET {NS_}/configmaps/{{name}}", f"GET {NS_}/persistentvolumeclaims/{{name}}",
+                      "GET /api/v1/persistentvolumes/{name}", f"GET {NET}/{{name}}", "GET /api/v1/namespaces/{name}",
+                      "GET /apis/storage.k8s.io/v1/storageclasses/{name}"},
     "scale": {"GET /apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale",
-              "PUT /apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale",
-              # 0.3.0: Start and Stop, without --current-replicas: a patch of the scale subresource
-              "PATCH /apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale"},
+              "PUT /apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale"},
     "rollout restart": {"PATCH /apis/apps/v1/namespaces/{namespace}/deployments/{name}"},
     "delete": {"DELETE /api/v1/namespaces/{namespace}/pods/{name}",
-               f"DELETE {DEPLOYMENT}", f"DELETE {NS_}/services/{{name}}", f"DELETE {NS_}/secrets/{{name}}",
-               f"DELETE {NS_}/configmaps/{{name}}", f"DELETE {NS_}/persistentvolumeclaims/{{name}}",
-               f"DELETE {NET}/{{name}}"},
+               f"DELETE {NS_}/services/{{name}}", f"DELETE {NS_}/secrets/{{name}}", f"DELETE {NS_}/configmaps/{{name}}",
+               f"DELETE {NS_}/persistentvolumeclaims/{{name}}", f"DELETE {NET}/{{name}}"},
     "logs": {"GET /api/v1/namespaces/{namespace}/pods/{name}/log"},
     # 0.3.0: a service's commands (server-side apply sends a PATCH of each object it names)
-    "apply": {"PATCH /api/v1/namespaces/{name}", f"PATCH {NS_}/persistentvolumeclaims/{{name}}",
-              f"PATCH {NS_}/secrets/{{name}}", f"PATCH {NS_}/services/{{name}}", f"PATCH {NS_}/configmaps/{{name}}",
-              f"PATCH {NS_}/pods/{{name}}", f"PATCH {NET}/{{name}}", f"PATCH {DEPLOYMENT}"},
-    "annotate": {f"GET {DEPLOYMENT}", f"PATCH {DEPLOYMENT}"},
+    "apply": {f"PATCH {NS_}/persistentvolumeclaims/{{name}}", f"PATCH {NS_}/secrets/{{name}}",
+              f"PATCH {NS_}/services/{{name}}", f"PATCH {NS_}/configmaps/{{name}}", f"PATCH {NS_}/pods/{{name}}",
+              f"PATCH {NET}/{{name}}"},
+    "create": {"POST /api/v1/namespaces"},
     "patch": {"PATCH /api/v1/persistentvolumes/{name}"},
-    "rollout undo": {f"GET {DEPLOYMENT}", "GET /apis/apps/v1/namespaces/{namespace}/replicasets", f"PATCH {DEPLOYMENT}"},
     "wait": {f"GET {NS_}/pods/{{name}}", f"GET {NS_}/persistentvolumeclaims/{{name}}"},
-    "exec": {f"POST {NS_}/pods/{{name}}/exec", f"GET {DEPLOYMENT}", "GET /api/v1/pods"},
+    "exec": {f"POST {NS_}/pods/{{name}}/exec"},
 }
 
 
@@ -112,7 +110,8 @@ def test_its_cards_are_sound_and_written_for_plugin_api_2_2():
 def test_the_kubectl_card_names_every_command_the_plugin_runs_and_no_other(tmp_path):
     p, k = flows()
     ran = {verb(argv[1:]) for argv in k.calls}
-    # 0.3.0: every command a service's plans run (FakeKube records them as the plugin sends them), on k3s and on kind
+    # 0.3.0: every command a service's plans and its cluster settings run (FakeKube records them as the plugin sends
+    # them), on k3s and on kind
     from test_services import node_port_flow, service_flow
 
     for fake in (service_flow(tmp_path / "k3s"), node_port_flow(tmp_path / "kind")):
@@ -120,7 +119,7 @@ def test_the_kubectl_card_names_every_command_the_plugin_runs_and_no_other(tmp_p
     claimed = {verb(c.name.split()[1:]) for c in card(cards.KUBECTL).used}
     assert ran == claimed, ran ^ claimed
     assert {verb(c.name.split()[1:]) for c in card(cards.KUBECTL).used if c.writes} == {
-        "scale", "rollout restart", "delete", "apply", "annotate", "patch", "rollout undo", "exec"}
+        "scale", "rollout restart", "delete", "apply", "create", "patch", "exec"}
     assert all(c.name.startswith("kubectl ") for c in card(cards.KUBECTL).calls)
 
 

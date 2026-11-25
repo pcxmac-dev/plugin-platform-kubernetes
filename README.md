@@ -47,17 +47,21 @@ output read as UTF-8; inside a distribution it runs through the WSL plugin's own
 It is a container plugin: liminal-libs 1.93.0's `ContainerHost`, the one "run a service" interface the service plugins
 (Jenkins, GoCD, Buildbot) ask, through its own runtime (`services.py`). Only this machine's clusters host a service: a
 context whose server is a loopback address or `kubernetes.docker.internal`, or a kubectl inside a running Liminal
-distribution (k3s). You let a service plugin use a context once (Service plugins, Let it…); each change it asks for is a
-plan in Kubernetes' own words that you approve on the page (Waiting for your answer), beside the firewall plugin's plan
-for its network.
+distribution (k3s).
 
-Its objects are applied as JSON on standard input (`kubectl apply --server-side --field-manager=liminal -f -`), in the
-namespace `liminal`: per part a Deployment (replicas 0 while stopped and 1 while it runs, Recreate, the image by
-digest), a LoadBalancer Service for its ports (else a NodePort, said as "differs"), a Secret for its secrets and a
-NetworkPolicy for its ports; per volume a claim kept with Retain; per service a NetworkPolicy keeping other pods out. An
-update keeps the previous revision (`kubectl rollout undo` goes back to it) and backs the claims up first through the
-image's own tar. Remove keeps the claims; only Delete its data… (asked twice) deletes them and their files. Its "page"
-services are scaled to 0 when the platform stops and when you turn the plugin off.
+**What you define first**, on its page's Clusters for services, for each cluster: the namespace (one of Liminal's alone:
+a namespace holding anything else is refused; one that is not there is made only on your second confirmation), the
+storage class, and each service's claim size. Until then every plan there is refused, saying which is missing. You also
+let a service plugin use a context once (Service plugins, Let it…); each change it asks for is a plan in Kubernetes' own
+words that you approve on the page (Waiting for your answer), beside the firewall plugin's plan for its network.
+
+Its objects are applied as JSON on standard input (`kubectl apply --server-side --field-manager=liminal -f -`): per part
+a bare Pod while it runs (`restartPolicy: Never`: a crashed service stays down, its exit and last lines on the page),
+kept in a ConfigMap while it is stopped, a LoadBalancer Service for its ports (else a NodePort, said as "differs"), a
+Secret for its secrets and a NetworkPolicy for its ports; per volume a claim kept with Retain; per service a
+NetworkPolicy keeping other pods out. An update keeps the previous part for a rollback and backs the claims up first
+through the image's own tar. Remove keeps the claims; only Delete its data… (asked twice) deletes them and their files.
+Its "page" services are stopped when the platform stops and when you turn the plugin off.
 
 ## A local cluster on this PC (none is installed by the plugin)
 
@@ -115,6 +119,10 @@ now), `scale(context, deployment, replicas)`, `restart(context, deployment)`, `d
 `logs(context, pod, container, lines, previous)` (100 lines unless given, at most 2,000). A deployment and a pod are
 named `namespace/name`; a context by its name (`kubectl:name` when two kubectls know one name). A refusal that `gone`
 accepts names it (`accept`), and the page asks a second confirmation before sending it.
+
+Since 0.3.0, beside the base's service hooks (`hosting`, `service_plan`, `approve_plan`, `apply_plan` and the rest):
+`set_cluster(context, namespace, storage_class, create)` (`create` accepts making a namespace that is not there) and
+`set_claim_size(context, service, size)` (`20Gi`), both its page's alone.
 
 ## From the command line
 
