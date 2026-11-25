@@ -46,7 +46,6 @@ from liminal_libs.instances import Store
 from liminal_libs.machines import containers as C
 from liminal_libs.machines.containerhost import ContainerHost, Outside
 from liminal_libs.machines.containers import Setting, Target
-from liminal_libs.machines.plans import Accept
 from liminal_libs.machines.plugin import liminal_scoped
 from liminal_libs.machines.wsl import WslDistribution
 
@@ -70,7 +69,6 @@ ROWS = 200  # a table's rows at most
 KINDS = ("nodes", "namespaces", "pods", "deployments", "services")
 KIND_OF = {"Node": "nodes", "Namespace": "namespaces", "Pod": "pods", "Deployment": "deployments", "Service": "services"}
 CLUSTER_WIDE = ("nodes", "namespaces")
-ACCEPT_NAMESPACE = "accept_namespace"  # 0.3.1: the install that makes the namespace you set (MORE_ACCEPTS)
 OLD_SETTINGS = "KUBERNETES_CLUSTERS"  # 0.3.0's settings, read until a cluster's are set again (then moved)
 NO_KUBECTL = ("no kubectl: a local cluster can be made with k3s or kind inside Liminal-Ubuntu, or with Docker Desktop's "
               "Kubernetes (which brings kubectl)")
@@ -153,7 +151,7 @@ class _Runtime:
         self.namespace: str | None = None
         self.clusters: dict = {}  # a context's key -> (when, its Cluster or None, why not): its nodes, read for services
         self.full = False  # whether the targets the base keeps were read with their clusters' nodes
-        self.local = threading.local()  # 0.3.1: make_ns, the target whose approved install makes its namespace now
+        self.local = threading.local()  # 0.3.1: update, the target whose approved update is carried out now
 
 
 def cell(text, sub=None):
@@ -224,14 +222,13 @@ class KubernetesPlugin(ContainerHost):
     # things before creating instances"): liminal-libs 1.95.0's settings, none picked for you
     TARGET_SETTINGS = (
         Setting("namespace", "Namespace", about=("one of Liminal's alone: a namespace holding anything else is refused; "
-                                                 "one that is not there is made by the first install, on your accept"),
+                                                 "one that is not there is made when you set it, on your second "
+                                                 "confirmation"),
                 example="liminal-ci"),
         Setting("storage_class", "Storage class", about="the storage class its claims ask for (one the cluster has)",
                 kind="choice", example="local-path"),
         Setting("size", "Claim size", about="what each claim of that service asks for (Mi, Gi or Ti)", kind="size",
                 per_service=True, example="20Gi"))
-    # 0.3.1: an install on a namespace that is not there makes it, on this second confirmation of its own
-    MORE_ACCEPTS = (ACCEPT_NAMESPACE,)
 
     def __init__(self, machines=None, runner=None, which=None, clock=None, wall=None, service_runner=None,
                  outside: Outside | None = None):
@@ -893,38 +890,23 @@ class KubernetesPlugin(ContainerHost):
         if cluster is None:
             raise Refusal(f"{target.id}: {why}")
         kc = replace(k, service=self._service_command)
-        make = getattr(self._rt.local, "make_ns", "") == target.id
         update = getattr(self._rt.local, "update", "") == target.id
         return KubeRuntime(kc.call, c.name, cluster, self.settings_of(target.id), wsl=k.distribution,
-                           where_data=target.where_data, make_namespace=make, digest_pull=update)
+                           where_data=target.where_data, digest_pull=update)
 
     def apply_plan(self, plan) -> dict:
-        """The base's; and (0.3.1) an approved install whose plan asked accept_namespace hands its runtime the making
-        of the namespace you set, before its first change (no other plan makes one); an update's runtime answers its
-        pull with the pinned digest (liminal-libs 1.95.0's update takes no PULLED_BY_ENGINE)."""
+        """The base's; and (0.3.1) an update's runtime answers its pull with the pinned digest (liminal-libs 1.95.0's
+        update takes no PULLED_BY_ENGINE)."""
         try:
             p = self._svc.plans.get(plan)
         except Exception:  # noqa: BLE001 - the base says why
             return ContainerHost.apply_plan(self, plan)
-        make = p.approved and p.action == "install" and any(a.name == ACCEPT_NAMESPACE for a in p.accepts)
-        self._rt.local.make_ns = p.target if make else ""
         adds = (p.extra.get("options") or {}).get("adds") if isinstance(p.extra, dict) else None
         self._rt.local.update = p.target if p.action == "update" and not adds else ""
         try:
             return ContainerHost.apply_plan(self, plan)
         finally:
-            self._rt.local.make_ns = self._rt.local.update = ""
-
-    def more_accepts(self, act, sid, t, rt, spec, facts) -> list:
-        """0.3.1 (liminal-libs 1.95.0's MORE_ACCEPTS): an install on a namespace you set that is not there asks to make
-        it (accept_namespace); any other plan there is refused."""
-        if not isinstance(rt, KubeRuntime) or facts.get("namespace_there", True):
-            return []
-        if act != "install":
-            raise Refused(f"{t.id}: {rt.gone_words()}")
-        return [Accept(ACCEPT_NAMESPACE, "Make the namespace?",
-                       f"the namespace {rt.namespace} is not on {t.id}: this install makes it first (kubectl create "
-                       "namespace), for Liminal's services alone; Liminal never labels or deletes it", "Make it")]
+            self._rt.local.update = ""
 
     def service_reads_wanted(self) -> bool:
         """Whether its page reads its clusters' services now: once a service plugin asked, a grant was made, a plan or a
@@ -1011,7 +993,8 @@ class KubernetesPlugin(ContainerHost):
 
     def _kube(self, c: Context, *args, timeout: float = 60):
         k = replace(c.kubectl, service=self._service_command)
-        code, out, err = k.call(f"--context={c.name}", READ, *args, timeout=timeout)
+        code, out, err = k.call(f"--context={c.name}", CHANGE if args[:1] == ("create",) else READ, *args,
+                                timeout=timeout)
         return code, str(out or ""), str(err or "")
 
     def _holds_services(self, t: Target) -> bool:
@@ -1043,8 +1026,8 @@ class KubernetesPlugin(ContainerHost):
 
     def check_target_setting(self, target, setting, value, sid, confirm) -> list:
         """0.3.0's set_cluster and set_claim_size checks, for liminal-libs 1.95.0's set_target_setting: a cluster of this
-        machine alone; a namespace by its name, one that is not there kept only on your second confirmation (`confirm`:
-        the first install there makes it, on its own accept), one holding what is not Liminal's refused, another refused
+        machine alone; a namespace by its name, one that is not there made on your second confirmation (`confirm`:
+        kubectl create namespace, from the page alone; the user, 2026-11-25: "When you set it"), one holding what is not Liminal's refused, another refused
         while services or their claims of Liminal's are in the one set; a storage class the cluster has; a claim's size
         in Mi, Gi or Ti."""
         c = self._target(target.id)
@@ -1062,10 +1045,13 @@ class KubernetesPlugin(ContainerHost):
                 if "notfound" not in err.lower().replace(" ", "") and "not found" not in err.lower():
                     raise Refused(f"{c.key}'s namespaces cannot be read: {words(KubeError(err))}")
                 if confirm is not True:
-                    raise Refused(f"{c.key} has no namespace {value}: the first install there makes it, for Liminal's "
-                                  "services alone (kubectl create namespace), on that plan's own second confirmation; "
-                                  "Liminal never deletes it", accept="confirm")
-                return [f"{value} is not on {c.key} yet: the first install there makes it, on your accept"]
+                    raise Refused(f"{c.key} has no namespace {value}: it is made now, for Liminal's services alone "
+                                  "(kubectl create namespace), on your second confirmation; Liminal never labels or "
+                                  "deletes it", accept="confirm")
+                code, out, err = self._kube(c, "create", "namespace", value)
+                if code != 0:
+                    raise Refused(f"{value} could not be made: {words(KubeError(err))}")
+                return [out.strip() or f"namespace/{value} created"]
             code, out, err = self._kube(c, "-n", value, "get", ANOTHERS, "-o", "json")
             if code != 0:
                 raise Refused(f"what {value} holds cannot be read: {words(KubeError(err))}")

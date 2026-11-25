@@ -4,9 +4,10 @@ things before creating instances"): `KubeRuntime`, one context's mechanism, and 
 
 Nothing of the cluster's is guessed: the namespace, the storage class and each service's claim size are the user's,
 set on the plugin's page for each context (since 0.3.1 liminal-libs 1.95.0's settings: kept through the login) before
-any plan there. No namespace is ever labelled or deleted here: one you name that is not there (a second confirmation on
-the page when you set it) is made by the first install there, asked as that plan's own `accept_namespace`, and by
-nothing else; one holding objects that are not Liminal's is refused.
+any plan there. No namespace is ever made, labelled or deleted here: one you name that is not there is made by the
+plugin's page alone, on your second confirmation when you set it (the user, 2026-11-25: "When you set it"); one gone
+since refuses an install ("set this cluster's namespace on its page again"); one holding objects that are not
+Liminal's is refused.
 
 Since 0.3.1 its network is said in the library's words (`network_want`): its pods' range as found, the cluster giving
 the addresses, shared by every service, no route; `pull` answers `containers.PULLED_BY_ENGINE` (the kubelet pulls by
@@ -216,17 +217,13 @@ class KubeRuntime(Runtime):
     mechanism = "kubernetes"
 
     def __init__(self, call: Callable, context: str, cluster: Cluster, settings: Settings, *, wsl: str = "",
-                 where_data: str = "", make_namespace: bool = False, digest_pull: bool = False):
+                 where_data: str = "", digest_pull: bool = False):
         if settings.missing():
             raise Refusal(f"{context}: {settings.missing()}")
         self._call, self.context, self.cluster, self.settings = call, context, cluster, settings
         self.namespace = settings.namespace
         self.wsl, self.where_data = wsl, where_data
         self._services: list | None = None
-        # 0.3.1: an approved install whose plan asked accept_namespace makes the namespace you set before its first
-        # change (and nothing else ever makes one)
-        self.make_namespace = bool(make_namespace)
-        self._ns_ready = False
         # 0.3.1: liminal-libs 1.95.0's update takes no PULLED_BY_ENGINE (its own digest check, unlike install's and an
         # added part's): an update's work is handed a runtime whose pull answers the pinned digest, as 0.3.0's did
         self.digest_pull = bool(digest_pull)
@@ -234,10 +231,6 @@ class KubeRuntime(Runtime):
     # -- kubectl -------------------------------------------------------------------------------------------------------
     def run(self, *args, ns: bool = True, change: bool = False, timeout: float = READ_S, check: bool = True,
             stdin: bytes | None = None, binary: bool = False, out: str | None = None):
-        if change and self.make_namespace and not self._ns_ready:
-            self._ns_ready = True
-            if self._get("namespace", self.namespace, ns=False) is None:
-                self.run("create", "namespace", self.namespace, ns=False, change=True, timeout=CHANGE_S)
         argv = [f"--context={self.context}", CHANGE if change else READ, *(("-n", self.namespace) if ns else ()),
                 *map(str, args)]
         code, stdout, stderr = self._call(*argv, timeout=timeout, stdin=stdin, binary=binary, out=out)
@@ -286,21 +279,18 @@ class KubeRuntime(Runtime):
         return {"name": name, "namespace": self.namespace, "labels": klabels(sid, kind, part),
                 "annotations": dict(ann or {"liminal.service": sid})}
 
-    # -- the namespace you set: made by an install on its own accept alone, never another's ---------------------------
+    # -- the namespace you set: never made by a plan, never another's ---------------------------------------------------
     def namespace_there(self) -> bool:
         """Whether the namespace you set is on the cluster now."""
         return self._get("namespace", self.namespace, ns=False) is not None
 
-    def gone_words(self) -> str:
-        return (f"the namespace {self.namespace} is not there: only an install makes it (on its own second confirmation, "
-                "accept_namespace)")
-
     def namespace_words(self) -> str:
-        """Why the namespace you set cannot take a service now ("" when it can): it holds objects that are not
-        Liminal's (refused, never shared: the stricter of the two paths). One that is not there is no reason here: an
-        install makes it, asked as its own accept (the plugin's more_accepts); any other plan is refused there."""
+        """Why the namespace you set cannot take a service now ("" when it can): it is not there (gone since you set
+        it: the page makes it again when you set it again), or it holds objects that are not Liminal's (refused, never
+        shared: the stricter of the two paths)."""
         if not self.namespace_there():
-            return ""
+            return (f"the namespace {self.namespace} is not there: set this cluster's namespace on its page again (it is "
+                    "made there, on your second confirmation)")
         others = others_in(self._items(ANOTHERS))
         if others:
             return (f"the namespace {self.namespace} holds what is not Liminal's ({', '.join(others[:4])}"
@@ -316,9 +306,6 @@ class KubeRuntime(Runtime):
             ns = self.namespace_words()
             if ns:
                 aspects["namespace"] = Aspect("cannot", ns)
-            elif not self.namespace_there():
-                aspects["namespace"] = Aspect("exact", f"the namespace {self.namespace} is not there yet: an install "
-                                                       "makes it first, asked as its own second confirmation")
             if spec.volumes() and not SIZE.match(str(self.settings.sizes.get(spec.sid) or "")):
                 aspects["volumes"] = Aspect("cannot", f"set the claim size of {spec.sid} for {self.context} on its "
                                                       "page first")
@@ -449,7 +436,7 @@ class KubeRuntime(Runtime):
         nets = [s["network"] for s in self.segments() if s.get("sid") == sid]
         return {"images": images, "containers": containers, "volumes": volumes, "networks": sorted(nets),
                 "namespace": self.namespace, "storage_class": self.settings.storage_class,
-                "size": str(self.settings.sizes.get(sid) or ""), "namespace_there": self.namespace_there()}
+                "size": str(self.settings.sizes.get(sid) or "")}
 
     def network_want(self, spec: ServiceSpec | None, sid: str) -> dict:
         """0.3.1 (liminal-libs 1.95.0, N27 a): its pods take the cluster's own addresses: the pods' range as found

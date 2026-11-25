@@ -187,30 +187,26 @@ def test_until_you_set_its_claim_size_a_service_with_data_is_refused(world):
         world.set("size", "1234567Gi", "jenkins/ci")
 
 
-def test_a_namespace_you_name_that_is_not_there_is_kept_on_a_second_confirmation_and_made_by_an_install(world):
-    with pytest.raises(Refusal, match="has no namespace liminal-ci") as e:
+def test_a_namespace_you_name_that_is_not_there_is_made_when_you_set_it_on_a_second_confirmation(world):
+    """The user, 2026-11-25: "When you set it": made by the page's set_target_setting, never by a plan."""
+    with pytest.raises(Refusal, match="has no namespace liminal-ci: it is made now") as e:
         world.set("namespace", "liminal-ci")
     assert e.value.accept == "confirm" and world.fake.changes() == []
     assert world.k8s.settings_of("default").namespace == ""
-    world.configure(namespace="liminal-ci", create=True)
+    said = world.set("namespace", "liminal-ci", confirm=True)
+    assert [c["args"] for c in world.fake.calls if c["verb"] == "create"] == [["create", "namespace", "liminal-ci"]]
+    assert any("liminal-ci" in line for line in said["lines"])  # its own lines
     assert world.k8s.settings_of("default").namespace == "liminal-ci"
-    assert "create" not in world.fake.verbs()  # 0.3.1: setting it makes nothing
     assert {"KUBERNETES_CLUSTERS", "KUBERNETES_TARGET_SETTINGS"} <= {k for k, _ in world.k8s.KEEPS}
+    assert world.k8s.MORE_ACCEPTS == ()  # no plan makes one
+    world.set("storage_class", "local-path")
+    world.set("size", "20Gi", "jenkins/ci")
     world.grant(configure=False)
-    plan = world.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "default", {})
-    made = next(a for a in plan["accepts"] if a["name"] == "accept_namespace")
-    assert "liminal-ci is not on default: this install makes it first" in made["words"]
-    assert world.page("kubernetes", "plan_words", plan["plan"])["approve_args"][-1] == "accept_namespace"
-    with pytest.raises(Refusal, match="namespace"):  # approved only with its own accept
-        world.page("kubernetes", "approve_plan", plan["plan"], True, False, True, False, False, False, False)
-    _, end = world.carry("install", spec(), target="default")
-    assert end["ok"], end
-    creates = [i for i, c in enumerate(world.fake.calls) if c["verb"] == "create"]
-    assert [world.fake.calls[i]["args"] for i in creates] == [["create", "namespace", "liminal-ci"]]
-    first_change = next(i for i, c in enumerate(world.fake.calls) if c["verb"] in ("apply", "patch", "delete", "wait"))
-    assert creates[0] < first_change  # made before anything else is
-    plan = world.jenkins.call("service_plan", "stop", "jenkins/ci", None, "", {})
-    assert "accept_namespace" not in [a["name"] for a in plan["accepts"]]  # there now: asked no more
+    plan, end = world.carry("install", spec(), target="default")
+    assert end["ok"], end and "accept_namespace" not in [a["name"] for a in plan["accepts"]]
+    assert [c["args"] for c in world.fake.calls if c["verb"] == "create"] == [["create", "namespace", "liminal-ci"]]
+    assert not any(c["verb"] in ("label", "annotate") or "namespace" in c["args"][1:2] and c["verb"] == "delete"
+                   for c in world.fake.calls)  # never labelled or deleted
 
 
 def test_a_namespace_holding_anothers_objects_is_refused_never_shared(world):
@@ -221,19 +217,17 @@ def test_a_namespace_holding_anothers_objects_is_refused_never_shared(world):
     assert world.k8s.settings_of("default").namespace == "" and world.fake.changes() == []
 
 
-def test_a_plan_reads_the_namespace_again_and_refuses_it_shared_and_any_but_an_install_where_it_is_gone(world):
+def test_a_plan_reads_the_namespace_again_and_refuses_it_gone_or_shared(world):
     world.grant()
     world.fake.objects[("Deployment", NS, "theirs")] = {"kind": "Deployment", "metadata": {"name": "theirs",
                                                                                           "namespace": NS}}
     with pytest.raises(Refusal, match=r"holds what is not Liminal's \(deployment/theirs\)"):
         world.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "default", {})
     del world.fake.objects[("Deployment", NS, "theirs")]
-    world.carry("install", spec(), target="default")
     del world.fake.objects[("Namespace", None, NS)]
-    before = len(world.fake.changes())
-    with pytest.raises(Refusal, match=f"the namespace {NS} is not there: only an install makes it"):
-        world.jenkins.call("service_plan", "stop", "jenkins/ci", None, "", {})
-    assert len(world.fake.changes()) == before
+    with pytest.raises(Refusal, match=f"the namespace {NS} is not there: set this cluster's namespace on its page again"):
+        world.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "default", {})
+    assert world.fake.changes() == []  # no plan makes it
 
 
 def test_a_storage_class_that_is_not_there_is_refused(world):
@@ -486,8 +480,8 @@ def test_the_page_lists_services_plans_plugins_kept_data_and_yours_to_define(wor
     assert [(r[0], r[1]["text"], r[2]) for r in rows] == [("default", "Namespace", "not set"),
                                                           ("default", "Storage class", "not set"),
                                                           ("default", "Claim size", "not set")]
-    accept = next(f for f in s["forms"] if f["id"] == "approve")["fields"]
-    assert "accept_namespace" in [x.get("name") for x in accept]  # its own accept, asked on the page as the base's are
+    setting = next(f for f in s["forms"] if f["id"] == "setting")
+    assert "confirm" in [x.get("name") for x in setting["fields"]]  # the second confirmation a namespace's making asks
 
 
 def test_the_conformance_sequence_runs_on_k3s_in_wsl(world):

@@ -51,7 +51,7 @@ distribution (k3s).
 
 **What you define first**, on its page's Yours to define (liminal-libs 1.95.0's settings, since 0.3.1), for each
 cluster: the namespace (one of Liminal's alone: a namespace holding anything else is refused; one that is not there is
-kept on your second confirmation and made by the first install there, on that plan's own `accept_namespace`), the
+made when you set it, on your second confirmation), the
 storage class, and each service's claim size. Until then every plan there is refused, saying which is missing. You also
 let a service plugin use a context once (Service plugins, Let it…); each change it asks for is a plan in Kubernetes' own
 words that you approve on the page (Waiting for your answer), beside the firewall plugin's plan for its network.

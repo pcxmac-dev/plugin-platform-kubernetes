@@ -13,9 +13,10 @@ On liminal-libs 1.95.0's hooks (SERVICE-INTERFACE.md §9.2); needs liminal-libs>
   table and forms are gone). Still no default: Liminal picks none of them.
 - **What 0.3.0 kept stays readable**: `KUBERNETES_CLUSTERS` is read for a cluster until one of its settings is set
   again, then moved into `KUBERNETES_TARGET_SETTINGS` whole (so setting one keeps the others).
-- **The namespace is made by a plan alone**: an install on a namespace you set that is not there asks
-  `accept_namespace` (`MORE_ACCEPTS`, `more_accepts`), and its work makes it (`kubectl create namespace`) before its
-  first change; any other plan there is refused. Setting it makes nothing.
+- **The namespace is made when you set it** (the user, 2026-11-25: "When you set it"): one that is not there is made
+  (`kubectl create namespace`) by `set_target_setting` on your second confirmation (`confirm`), from the page alone,
+  its lines said; no plan makes one, and an install on a namespace gone since is refused ("set this cluster's
+  namespace on its page again"). It declares no `MORE_ACCEPTS`. Never labelled or deleted.
 - **Its network in the library's words**: `network_want` answers the pods' range as found (the first IPv4 one its nodes
   say), `assigns="kubernetes"`, shared, no route: the firewall reserves it as it is and hands out no address. Since the
   base never drops a shared network, the service's own NetworkPolicy goes with its last part's Remove.
