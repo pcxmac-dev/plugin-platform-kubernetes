@@ -164,6 +164,15 @@ def two_clusters():
     return Kubectl(**{"kind-liminal": FakeCluster(), "docker-desktop": FakeCluster(answering=False, server="kubernetes.docker.internal:6443")})
 
 
+SERVICE_TABLES = ["Liminal's services", "Waiting for your answer", "Service plugins", "Kept data"]  # 0.3.0's, the base's
+SERVICE_FORMS = ("approve", "decline", "grant", "revoke", "forget")
+
+
+def own_forms(s: dict) -> list[dict]:
+    """The forms of its own (0.3.0: the services' come after them)."""
+    return [f for f in s["forms"] if f["id"] not in SERVICE_FORMS]
+
+
 def made(value):
     t = kc.moment(value)
     return {"text": kc.age(value, NOW), "sub": kc.local_time(t)}
@@ -176,7 +185,7 @@ def test_no_kubectl_says_how_a_local_cluster_is_made():
     assert s["why"] == (kp.NO_KUBECTL + ". Liminal-Ubuntu is stopped: a kubectl in it is looked for once it runs (a look never starts it)")
     assert kp.NO_KUBECTL.startswith("no kubectl: a local cluster can be made with k3s or kind inside Liminal-Ubuntu")
     assert booted(wsl.calls) == [] and not p.present()  # only `wsl --list --verbose`: nothing booted
-    assert s["tables"][0]["rows"] == [] and s["tables"][0]["empty"].startswith("No kubectl: a local cluster") and s["forms"] == []
+    assert s["tables"][0]["rows"] == [] and s["tables"][0]["empty"].startswith("No kubectl: a local cluster") and own_forms(s) == []
     bare = KubernetesPlugin(machines=[], which=lambda name: None)
     assert bare.status()["why"] == kp.NO_KUBECTL
     mine, wsl = here(wsl_state="Running", inside=two_clusters(), distribution="Ubuntu")  # a WSL plugin pointed at the user's own
@@ -201,8 +210,9 @@ def test_this_machines_kubectl_its_contexts_and_the_shown_contexts_objects():
                              "connections (is the cluster running?)")
     assert (s["shown"], s["server"], s["namespace"]) == ("kind-liminal (cluster kind-liminal at https://127.0.0.1:41867)", "v1.34.0", "every namespace")
     assert (s["nodes"], s["pods"], s["deployments"], s["services"]) == ("2 (1 ready)", "4 running of 5", "3 (2 with every replica ready)", "4")
-    assert [t["title"] for t in s["tables"]] == ["Kubernetes contexts", "Nodes", "Namespaces", "Pods", "Deployments", "Services"]
-    contexts, nodes, namespaces, pods, deployments, services = s["tables"]
+    assert [t["title"] for t in s["tables"]] == ["Kubernetes contexts", "Nodes", "Namespaces", "Pods", "Deployments", "Services",
+                                                 *SERVICE_TABLES]
+    contexts, nodes, namespaces, pods, deployments, services = s["tables"][:6]
     assert contexts["rows"] == [[{"text": "kind-liminal", "sub": "current"}, {"text": "kind-liminal", "sub": "https://127.0.0.1:41867"}, "default",
                                  {"text": "this machine", "sub": "v1.34.2"}, {"text": "answers", "sub": "v1.34.0"}],
                                 ["docker-desktop", {"text": "docker-desktop", "sub": "https://kubernetes.docker.internal:6443"}, "liminal",
@@ -241,9 +251,9 @@ def test_this_machines_kubectl_its_contexts_and_the_shown_contexts_objects():
                                                  ["liminal", "api", "LoadBalancer", "10.96.44.2", "443:31443/TCP", "<pending>"],
                                                  ["liminal", "web", "NodePort", "10.96.120.7", "80:30080/TCP", "–"]]
     assert services["rows"][2][6]["text"] == "45h"  # as kubectl says an age under two days
-    forms = {f["id"]: f for f in s["forms"]}
+    forms = {f["id"]: f for f in own_forms(s)}
     assert list(forms) == ["scale", "restart", "delete", "logs"]
-    for f in s["forms"]:  # the fields are the hook's arguments, in order; the context shown fixed in each
+    for f in own_forms(s):  # the fields are the hook's arguments, in order; the context shown fixed in each
         assert [x["name"] for x in f["fields"]] == list(inspect.signature(getattr(p, f["hook"])).parameters)
         assert f["fields"][0] == {"name": "context", "label": "Context", "type": "fixed", "value": "kind-liminal"}
     assert forms["delete"]["confirm"]["danger"] is True and forms["delete"]["fields"][2]["type"] == "accept"
@@ -260,7 +270,7 @@ def test_a_context_and_a_namespace_chosen_on_the_page():
     assert ["C:/bin/kubectl.exe", "--context=kind-liminal", "--request-timeout=15s", "get", "nodes,namespaces,pods,deployments,services",
             "-n", "liminal", "-o", "json"] in k.calls
     assert s["summary"].endswith("· 2 of 2 pods running in liminal") and s["namespace"] == "namespace liminal"
-    contexts, nodes, namespaces, pods, deployments, services = s["tables"]
+    contexts, nodes, namespaces, pods, deployments, services = s["tables"][:6]
     assert {r[0] for r in pods["rows"]} == {"liminal"} and len(nodes["rows"]) == 2  # the nodes are the cluster's
     assert [r[2] for r in namespaces["rows"]] == ["–", "–", "2", "–"] and namespaces["options"][0]["value"] == "liminal"
     assert [r[1]["text"] for r in deployments["rows"]] == ["web", "worker"] and [r[1] for r in services["rows"]] == ["api", "web"]
@@ -273,7 +283,7 @@ def test_a_context_and_a_namespace_chosen_on_the_page():
     assert chosen["said"] == "showing docker-desktop's nodes, namespaces, pods, deployments and services"
     s = p.status()
     assert s["valid"] is True and s["problem"].startswith("docker-desktop does not answer: its server kubernetes.docker.internal:6443")
-    assert [t["title"] for t in s["tables"]] == ["Kubernetes contexts", "Nodes"] and s["forms"] == []
+    assert [t["title"] for t in s["tables"]] == ["Kubernetes contexts", "Nodes", *SERVICE_TABLES] and own_forms(s) == []
     assert s["tables"][1]["empty"].startswith("docker-desktop does not answer: ")
     with pytest.raises(ValueError, match="no context 'nope' here: kind-liminal, docker-desktop"):
         p.ask("choose_context", "nope")
@@ -365,7 +375,12 @@ def test_what_was_read_is_kept_nothing_runs_on_its_own_and_detached_it_is_forgot
     interface = p.attach(App(), None)
     assert threading.active_count() == before and k.calls == []  # attached: nothing asked yet, no thread of its own
     assert set(interface["hooks"]) == {"present", "status", "choose_context", "choose_namespace", "refresh", "scale", "restart",
-                                       "delete_pod", "logs"}
+                                       "delete_pod", "logs",
+                                       # 0.3.0: the one "run a service" interface (liminal-libs 1.93.0's ContainerHost)
+                                       "hosting", "hosted", "hosted_logs", "exposures", "plan_words", "service_work",
+                                       "service_plan", "approve_plan", "decline_plan", "apply_plan", "service_cancel",
+                                       "hosted_file", "release_owned", "grant_service", "revoke_service", "forget_volume",
+                                       "segments"}
     p.status()
     n = len(k.calls)
     t[0] += 29

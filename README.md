@@ -42,6 +42,23 @@ credential plugin (aws, gcloud) then too.
 This machine's kubectl runs windowless (`CREATE_NO_WINDOW` on Windows), without this process's standard input, its
 output read as UTF-8; inside a distribution it runs through the WSL plugin's own `wsl` (the library's, windowless too).
 
+## Liminal's services (0.3.0)
+
+It is a container plugin: liminal-libs 1.93.0's `ContainerHost`, the one "run a service" interface the service plugins
+(Jenkins, GoCD, Buildbot) ask, through its own runtime (`services.py`). Only this machine's clusters host a service: a
+context whose server is a loopback address or `kubernetes.docker.internal`, or a kubectl inside a running Liminal
+distribution (k3s). You let a service plugin use a context once (Service plugins, Let it…); each change it asks for is a
+plan in Kubernetes' own words that you approve on the page (Waiting for your answer), beside the firewall plugin's plan
+for its network.
+
+Its objects are applied as JSON on standard input (`kubectl apply --server-side --field-manager=liminal -f -`), in the
+namespace `liminal`: per part a Deployment (replicas 0 while stopped and 1 while it runs, Recreate, the image by
+digest), a LoadBalancer Service for its ports (else a NodePort, said as "differs"), a Secret for its secrets and a
+NetworkPolicy for its ports; per volume a claim kept with Retain; per service a NetworkPolicy keeping other pods out. An
+update keeps the previous revision (`kubectl rollout undo` goes back to it) and backs the claims up first through the
+image's own tar. Remove keeps the claims; only Delete its data… (asked twice) deletes them and their files. Its "page"
+services are scaled to 0 when the platform stops and when you turn the plugin off.
+
 ## A local cluster on this PC (none is installed by the plugin)
 
 As the projects document them (2026-11-08):

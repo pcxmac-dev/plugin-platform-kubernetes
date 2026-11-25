@@ -7,6 +7,14 @@ asked whether its cluster answers; for the context chosen on the platform's page
 deployments and services (in the namespace chosen, or every one); and what the page changes once confirmed: a
 deployment scaled or its rollout restarted, a pod deleted, a pod's last log lines read.
 
+Since 0.3.0 it hosts Liminal's services (liminal-libs 1.93.0's ContainerHost, the one "run a service" interface) on the
+clusters of this machine (a context whose server is a loopback address or kubernetes.docker.internal, or a kubectl inside
+a running Liminal distribution: k3s): a service plugin's plan, in Kubernetes' own words, approved on the page; a grant
+once per service plugin and context; objects applied as JSON on standard input in the namespace `liminal` (services.py:
+a Deployment per part at replicas 0 or 1, Recreate, by digest; a LoadBalancer Service, else a NodePort said as
+"differs"; a Secret for its secrets; claims kept, Retain; a NetworkPolicy per service); its "page" services scaled to 0
+with the platform and when it is turned off. A cluster on another machine is "not here".
+
 A kubectl inside WSL is looked for, and asked, only while WSL lists its distribution running (a `wsl -d` boots a stopped
 one, and a look never starts it); one in a distribution that is not Liminal's own never. Nothing runs on its own: the
 plugin reads when the platform asks (what it read kept READ_S; a change reads again at once), holds no process and no
@@ -21,21 +29,27 @@ thread between asks, and forgets what it read when detached.
 from __future__ import annotations
 
 import concurrent.futures
+import json
+import os
 import shutil
+import sys
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
-from liminal_libs.machines.plugin import MachinePlugin, liminal_scoped
+from liminal_libs.machines.containerhost import ContainerHost, Outside
+from liminal_libs.machines.containers import Target
+from liminal_libs.machines.plugin import liminal_scoped
 from liminal_libs.machines.wsl import WslDistribution
 
 from . import apis as cards
 from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, contexts_of, deployment_view, local_time, log_lines,
-                      moment, node_view, pod_view, service_view, span, version_of, words)
+                      moment, node_view, pod_view, service_run, service_view, span, version_of, words)
+from .services import NS, Cluster, KubeRuntime, is_here
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
 PROBE = "--request-timeout=5s"  # a cluster that does not answer in this long is said not to answer
 READ = "--request-timeout=15s"
@@ -129,6 +143,8 @@ class _Runtime:
         self.reading: Reading | None = None
         self.context: str | None = None
         self.namespace: str | None = None
+        self.clusters: dict = {}  # a context's key -> (when, its Cluster or None, why not): its nodes, read for services
+        self.full = False  # whether the targets the base keeps were read with their clusters' nodes
 
 
 def cell(text, sub=None):
@@ -172,8 +188,10 @@ def _each(fn, items) -> list:
         return list(pool.map(fn, items))
 
 
-class KubernetesPlugin(MachinePlugin):
-    """Kubernetes for the platform: present when a kubectl is found, valid when one of its contexts' clusters answers."""
+class KubernetesPlugin(ContainerHost):
+    """Kubernetes for the platform: present when a kubectl is found, valid when one of its contexts' clusters answers;
+    and since 0.3.0 the one "run a service" interface (liminal-libs 1.93.0's ContainerHost) on this machine's clusters,
+    through its own runtime (services.KubeRuntime)."""
 
     name = "kubernetes"
     title = "Kubernetes"
@@ -185,15 +203,24 @@ class KubernetesPlugin(MachinePlugin):
     order = 706
     ICON = "kubernetes"  # Kubernetes' helm (liminal-libs 1.33.0's icons.js)
     SECTION = "virtualization"  # drawn under the platform's Virtualization plugins (liminal-platform 0.26.0)
-    HOOKS = (*MachinePlugin.HOOKS, "choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs")
+    RUNTIME = "kubernetes"
+    HOOKS = (*ContainerHost.HOOKS, "choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs")
+    READ_HOOKS = ("refresh", "logs")  # its own reads, declared (0.3.0) beside the base's
+    # its own changes, from its page alone (0.3.0; the networking design's §8.1, N1 a): no other plugin asks them
+    PAGE_ONLY_HOOKS = ("choose_context", "choose_namespace", "scale", "restart", "delete_pod")
 
-    def __init__(self, machines=None, runner=None, which=None, clock=None, wall=None):
+    def __init__(self, machines=None, runner=None, which=None, clock=None, wall=None, service_runner=None,
+                 outside: Outside | None = None):
         self._given = machines  # the machine plugins whose WSL distributions are looked in (a test's); else the platform's
         self._runner = runner  # this machine's kubectl: (args, timeout) -> (code, out, err); kubectl.run (windowless) unless given
         self._which = which  # (name) -> its path: shutil.which unless given
         self._clock = clock or time.monotonic
         self._wall = wall or time.time
+        # (argv, timeout, stdin=, binary=, out=) -> (code, out, err): a service's kubectl commands (0.3.0),
+        # kubectl.service_run unless given; a test that gives only `runner` has those it cannot take refused, never run
+        self._service_runner = service_runner
         self._rt = _Runtime()
+        ContainerHost.__init__(self, outside or Outside(clock=self._clock, wall=self._wall, holders=self._port_holders))
 
     # -- the kubectls and the contexts ------------------------------------------------------------------------
     def _machines(self) -> list:
@@ -319,6 +346,7 @@ class KubernetesPlugin(MachinePlugin):
     def _forget(self) -> None:
         with self._rt.lock:
             self._rt.reading = None
+            self._rt.clusters.clear()
 
     def detach(self) -> None:
         """Detached (the platform ending, the plugin turned off): what it read goes; nothing of its own was running."""
@@ -365,6 +393,9 @@ class KubernetesPlugin(MachinePlugin):
         out.update(self._facts(r, shown))
         out["tables"] = self._tables(r, shown)
         out["forms"] = self._forms(r, shown) if shown is not None and shown.answering and r.listing else []
+        services = self.service_status()  # 0.3.0: Liminal's services, the plans waiting, the service plugins, kept data
+        out["tables"] += services.get("tables") or []
+        out["forms"] += services.get("forms") or []
         out["actions"] = [{"hook": "refresh", "args": [], "title": "Read again",
                            "note": f"asks every context's cluster again now (what was read is kept {READ_S:g} s)"}]
         trouble = [f"{shown.key}'s {kind} could not be read: {why}" for kind, why in (r.listing.problems.items() if r.listing else ())]
@@ -663,7 +694,12 @@ class KubernetesPlugin(MachinePlugin):
         if not 0 <= n <= MAX_REPLICAS:
             raise ValueError(f"a deployment is scaled to 0 to {MAX_REPLICAS} replicas from here, not {n}")
         c = self._target(context)
-        was = deployment_view(self._get(c, ns, "deployment", name))["wanted"]
+        d = self._get(c, ns, "deployment", name)
+        sid = service_of(d)
+        if sid and n > 1:  # 0.3.0: a service's Deployment runs one pod or none (Recreate, on its own claims)
+            raise Refusal(f"{ns}/{name} is Liminal's service {sid}: it runs one pod or none, never {n} (Start and Stop "
+                          f"on {sid.split('/', 1)[0]}'s page)")
+        was = deployment_view(d)["wanted"]
         if was == n:
             return {"said": f"{ns}/{name} wants {plural(n, 'replica')} already in {c.key}", "lines": [], "ok": True}
         try:
@@ -724,6 +760,151 @@ class KubernetesPlugin(MachinePlugin):
         when = span(out)
         return {"said": f"the last {plural(len(got), 'line')} of {whose} in {c.key}" + (f" ({when})" if when else ""),
                 "lines": got, "ok": True}
+
+    # -- the one "run a service" interface (0.3.0, liminal-libs 1.93.0's ContainerHost) ---------------------------------
+    def _service_command(self, argv, timeout, stdin=None, binary=False, out=None):
+        if self._service_runner is not None:
+            return self._service_runner(argv, timeout, stdin=stdin, binary=binary, out=out)
+        if self._runner is not None:  # a test's plain stand-in: what it cannot take is refused, never run for real
+            if stdin is not None or binary or out or (argv and argv[0] == "wsl"):
+                raise Refusal("this stand-in runner takes no standard input, bytes, file or wsl: give a service runner")
+            return self._runner(argv, timeout)
+        return service_run(argv, timeout, stdin=stdin, binary=binary, out=out)
+
+    def _cluster(self, c: Context) -> tuple[Cluster | None, str]:
+        """A context's cluster as its nodes say (kept READ_S): its balancer, where a port is reached, its nodes'
+        architecture, its pods' ranges and the images they hold; (None, why) when its nodes cannot be read."""
+        now = self._clock()
+        with self._rt.lock:
+            kept = self._rt.clusters.get(c.key)
+        if kept is not None and now - kept[0] < READ_S:
+            return kept[1], kept[2]
+        k = replace(c.kubectl, service=self._service_command)
+        try:
+            code, out, err = k.call(f"--context={c.name}", READ, "get", "nodes", "-o", "json", timeout=60)
+            if code != 0:
+                raise KubeError(err or out or f"kubectl get nodes failed ({code})")
+            data = json.loads(out or "{}")
+            got: tuple = (Cluster.of(list(data.get("items") or []), c.name, c.server), "")
+        except (KubeError, ValueError) as e:
+            got = (None, f"its nodes cannot be read: {words(e) if isinstance(e, KubeError) else e}")
+        with self._rt.lock:
+            self._rt.clusters[c.key] = (now, *got)
+        return got
+
+    @staticmethod
+    def _lan_words(cluster: Cluster | None, distribution: str) -> str:
+        if cluster is None or cluster.balancer == "none":
+            return "a NodePort (30000 to 32767) at the node's address, not the port asked for (decision 12 a)"
+        if cluster.balancer == "desktop":
+            return "Docker Desktop's balancer publishes it on this PC's own addresses"
+        if distribution:
+            return (f"k3s' ServiceLB publishes it at its node's address inside {distribution} (WSL's NAT): Windows "
+                    "reaches it there, your network does not: the Windows firewall's Expose… brings a port proxy for it")
+        return "k3s' ServiceLB publishes it on its node's addresses"
+
+    def targets(self, fresh: bool = False) -> list[Target]:
+        """The base's targets, read again with their clusters' nodes once its services are wanted (until then they are
+        the contexts alone: its page asks nothing more than before 0.3.0)."""
+        if not fresh and not self._rt.full and self.service_reads_wanted():
+            fresh = True
+        return ContainerHost.targets(self, fresh)
+
+    def runtime_targets(self) -> list[Target]:
+        """Each context as a target: ready while its cluster answers and its nodes can be read; a server on another
+        machine "not here" (a service's data stays on this machine, decision 13). Starts nothing: a kubectl in a stopped
+        distribution is not even looked for; its clusters' nodes are read only once its services are wanted."""
+        r = self._read()
+        out = []
+        linux = sys.platform.startswith("linux")
+        wanted = self.service_reads_wanted()
+        self._rt.full = wanted
+        for c in r.contexts:
+            k = c.kubectl
+            here = is_here(c.server)
+            cluster, why = self._cluster(c) if (wanted and c.answering and here) else (None, "")
+            state = "ready" if c.answering else "not answering"
+            why = why if c.answering else (c.why or "not asked")
+            if wanted and c.answering and here and cluster is None:
+                state = "no rights"
+            if not here:
+                state, why = "not here", (f"{c.key}'s server {c.server or '?'} is on another machine: a service's data "
+                                          "stays on this machine (decision 13)")
+            in_wsl = bool(k.distribution) or (linux and bool(os.environ.get("WSL_DISTRO_NAME")))
+            stack = "wsl" if in_wsl else "linux" if linux else "windows"
+            dist = k.distribution
+            if cluster is not None and cluster.k3s:
+                where = "in k3s' local-path folders on its node" + (
+                    f", inside {dist}'s virtual disk (unregistering {dist} deletes it)" if dist else "")
+            elif cluster is not None and cluster.balancer == "desktop":
+                where = "in Docker Desktop's VM disk"
+            else:
+                where = "where the cluster's default storage class keeps it"
+            out.append(Target(id=c.key, plugin=self.name, title=f"Kubernetes {c.version or ''} ({c.key}) through "
+                              f"{k.where}".replace("  ", " "), mechanism="kubernetes",
+                              system=cluster.system if cluster else "linux", arch=cluster.arch if cluster else "amd64",
+                              here=here, state=state, why="" if state == "ready" else why,
+                              reach=(cluster.reach if cluster else "") or "127.0.0.1",
+                              path=cluster.path if cluster else "node-port", lan_words=self._lan_words(cluster, dist),
+                              firewall="linux" if linux and not in_wsl else "windows", wsl=dist,
+                              wsl_plugin=k.name if dist else "", stack=stack, platform=self._platform(),
+                              where_data=where, version=c.version))
+        return out
+
+    def runtime_of(self, target: Target) -> KubeRuntime:
+        """That context's KubeRuntime: its kubectl (this machine's, or the distribution's through wsl) given standard
+        input through the service runner, and what its nodes said."""
+        c = self._read().context(target.id)
+        if c is None or not c.answering:
+            raise Refusal(f"{target.id} does not answer now: {c.why if c else 'it is not here'}")
+        k = c.kubectl
+        if k.distribution:
+            d, running = self._running(k.plugin)
+            if not running:
+                raise Refusal(f"{target.id} is not asked now: {k.distribution} is "
+                              f"{str(d.state).lower() if d else 'not installed'}, and nothing here starts it")
+        cluster, why = self._cluster(c)
+        if cluster is None:
+            raise Refusal(f"{target.id}: {why}")
+        kc = replace(k, service=self._service_command)
+        return KubeRuntime(kc.call, c.name, cluster, wsl=k.distribution, where_data=target.where_data)
+
+    def service_reads_wanted(self) -> bool:
+        """Whether its page reads its clusters' services now: once a service plugin asked, a grant was made, a plan or a
+        work is held, or the shown context's deployments include one of Liminal's services; otherwise its page asks
+        nothing more than before 0.3.0."""
+        if self._svc.plans.waiting() or self._svc.works.all() or self._svc.askers or self.grants():
+            return True
+        r = self._read()
+        return r.listing is not None and any(service_of(d) for d in r.listing.of("deployments"))
+
+    def _kept_secret_words(self, t: Target, spec) -> str:
+        names = ", ".join(f"{s.variable} (as {s.env})" for s in spec.secrets())
+        return (f"{names}: kept in a Secret in the namespace {NS} of {t.id}, which lives in the cluster's datastore "
+                "(k3s' is not encrypted unless it was set up with secrets encryption): anyone who may read Secrets "
+                "there can read it; it is handed to the container by environment alone")
+
+    def _port_holders(self, port: int) -> list[str]:
+        """Who listens on `port` of this machine, from its socket table (nothing is sent anywhere): each program in
+        words; [] when none, or when the table cannot be read."""
+        try:
+            from liminal_libs import resources
+            from liminal_libs.machines.modelserver import held_words, holders
+
+            held = holders(int(port), resources.default_probe())
+            return [held_words(int(port), held)] if held else []
+        except Exception:  # noqa: BLE001 - a table that cannot be read: no holder known
+            return []
+
+
+def service_of(d: dict) -> str:
+    """The Liminal service a Deployment is (its pod template's liminal.service annotation, on a Deployment labelled
+    app.kubernetes.io/managed-by=liminal), "" for none."""
+    m = (d or {}).get("metadata") or {}
+    if (m.get("labels") or {}).get("app.kubernetes.io/managed-by") != "liminal":
+        return ""
+    t = ((((d or {}).get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations") or {}
+    return str(t.get("liminal.service") or "")
 
 
 MACHINE = KubernetesPlugin()

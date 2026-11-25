@@ -58,6 +58,40 @@ def run(args, timeout: float) -> tuple[int, str, str]:
     return done.returncode, text(done.stdout), text(done.stderr)
 
 
+def _dropped(env: dict) -> dict:
+    """A child's environment without Liminal's own variables (LIMINAL_*) and without the pairs the installed plugins
+    declare (their keys: on Windows kept as user variables every process inherits), as plugin-platform-docker's."""
+    try:
+        from liminal_libs.sources.registry import variables
+
+        declared = set(variables() or ())
+    except Exception:  # noqa: BLE001 - a registry that cannot say: Liminal's own names still go
+        declared = set()
+    return {k: v for k, v in env.items() if not k.upper().startswith("LIMINAL_") and k not in declared}
+
+
+def service_run(args, timeout: float, stdin: bytes | None = None, binary: bool = False, out: str | None = None):
+    """A service's kubectl command (0.3.0, the service runtime's runner), windowless: `stdin` given to it (a manifest's
+    JSON, a Secret's value travelling there alone), its output as bytes (`binary`) or written to the file `out` (a
+    backup), never this process's standard input. Liminal's own variables and every plugin's declared pairs are left out
+    of its environment. (exit code, output, errors)."""
+    args = [str(a) for a in args]
+    environment = _dropped({**os.environ, **UTF8_WSL})
+    feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
+    try:
+        if out:
+            with open(out, "wb") as sink:
+                done = subprocess.run(args, stdout=sink, stderr=subprocess.PIPE, timeout=timeout, env=environment,
+                                      **feed, **no_window())
+            return done.returncode, b"", text(done.stderr)
+        done = subprocess.run(args, capture_output=True, timeout=timeout, env=environment, **feed, **no_window())
+    except subprocess.TimeoutExpired:
+        raise KubeError(f"{program(args[0])} {' '.join(args[1:4])} took more than {timeout:g} s") from None
+    except OSError as e:
+        raise KubeError(f"{program(args[0]) if args else 'kubectl'} could not run: {e}") from None
+    return done.returncode, (done.stdout or b"") if binary else text(done.stdout), text(done.stderr)
+
+
 @dataclass(frozen=True)
 class Kubectl:
     """A kubectl to ask: this machine's (`path`, on PATH) or one inside a WSL distribution of Liminal's own
@@ -71,6 +105,23 @@ class Kubectl:
     plugin: object = None  # the WSL plugin whose wsl reaches the distribution
     client: str = ""
     runner: object = None
+    # (argv, timeout, stdin=, binary=, out=) -> (code, out, err): a service's commands (0.3.0), which take standard input
+    # (the manifests' JSON), bytes and a file; set by the plugin (service_run, or a test's stand-in)
+    service: object = None
+
+    def argv(self, *args: str) -> list[str]:
+        """The command line of a service's kubectl command: this machine's kubectl, or the distribution's reached
+        through wsl itself (`wsl -d <distribution> --exec kubectl`), since a backup's bytes cross unchanged that way."""
+        head = ["wsl", "-d", self.distribution, "--exec", "kubectl"] if self.distribution else [self.path or "kubectl"]
+        return [*head, *[str(a) for a in args]]
+
+    def call(self, *args: str, timeout: float = READ_TIMEOUT_S, stdin: bytes | None = None, binary: bool = False,
+             out: str | None = None) -> tuple:
+        """A service's kubectl command with standard input (0.3.0): (exit code, output, errors), never raising on a
+        refusal of kubectl's own; KubeError when no service runner was given."""
+        if self.service is None:
+            raise KubeError("this kubectl takes no service command: no service runner was given")
+        return self.service(self.argv(*args), timeout, stdin=stdin, binary=binary, out=out)
 
     def run(self, *args: str, timeout: float = READ_TIMEOUT_S) -> str:
         """kubectl's output; KubeError in its own words when it refuses or fails."""

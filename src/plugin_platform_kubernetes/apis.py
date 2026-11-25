@@ -15,6 +15,9 @@ _K = "https://kubernetes.io/docs/reference/kubectl/generated/"
 _API = "https://kubernetes.io/docs/reference/kubernetes-api/"
 _POD = _API + "core/pod-v1/"
 _DEPLOYMENT = _API + "apps/deployment-v1/"
+_CLAIM = _API + "core/persistent-volume-claim-v1/"
+_POLICY = _API + "networking/network-policy-v1/"
+_SVC = "inside an approved plan's work alone (0.3.0)"
 
 
 def _cmd(name: str) -> str:
@@ -52,12 +55,16 @@ KUBECTL_CLI = Api(
         Area("Version", "version: kubectl's own and the server's", _cmd("version"), covered="each kubectl's own version"),
         Area("Scaling", "scale and autoscale: a workload's replicas", _cmd("scale"), covered="a deployment scaled"),
         Area("Rollouts", "rollout: restart, status, history, undo, pause, resume", _cmd("rollout"),
-             covered="a deployment's rollout restarted"),
-        Area("Deleting", "delete: objects deleted by name, label or file", _cmd("delete"), covered="a pod deleted"),
+             covered="a deployment's rollout restarted; a service rolled back to its kept revision (undo)"),
+        Area("Deleting", "delete: objects deleted by name, label or file", _cmd("delete"),
+             covered="a pod deleted; a service's objects removed, its claims only by Delete its data…"),
         Area("Logs and debugging", "logs, attach, exec, port-forward, proxy, cp, debug, top", _cmd("logs"),
-             covered="a pod's last log lines (this run or the one before)"),
+             covered="a pod's last log lines (this run or the one before); a service's readable file, backup and restore "
+                     "(exec)"),
         Area("Making and changing objects", "create, apply, edit, patch, replace, set, label, annotate, expose, run, diff, "
-                                            "kustomize, wait", _cmd("apply")),
+                                            "kustomize, wait", _cmd("apply"),
+             covered="a service's objects applied server-side from standard input, its kept revision marked (annotate), "
+                     "its volume's reclaim policy set (patch), each step waited for (wait)"),
         Area("Cluster management", "cluster-info, cordon, uncordon, drain, taint, certificate", _cmd("drain")),
         Area("Access checks", "auth can-i and auth whoami: what a user may do", _cmd("auth")),
         Area("Plugins and preferences", "plugin, kuberc, completion, options", _cmd("plugin")),
@@ -74,22 +81,47 @@ KUBECTL_CLI = Api(
              "(-n NAMESPACE for one; one kind at a time when that is refused)", "Reading objects",
              used="the Nodes, Namespaces, Pods, Deployments and Services tables", docs=_cmd("get")),
         Call("kubectl get deployment NAME -o json", "one object read (a deployment, a pod)", "Reading objects",
-             used="a deployment or a pod read again before it is changed", docs=_cmd("get")),
+             used="a deployment or a pod read again before it is changed; a service's Deployment, claim, volume and "
+                  "network policy read back (0.3.0)", docs=_cmd("get")),
         Call("kubectl scale deployment/NAME --replicas=N --current-replicas=M", "a deployment's replicas set, only if it "
-             "still wants M", "Scaling", used="Scale… a deployment (0 to 100 replicas)", docs=_cmd("scale"), writes=True),
+             "still wants M", "Scaling", used="Scale… a deployment (0 to 100 replicas; a service's at most 1); a service "
+             "started (1) and stopped (0) without --current-replicas, " + _SVC,
+             docs=_cmd("scale"), writes=True),
         Call("kubectl rollout restart deployment/NAME", "its pods replaced as its rollout strategy says", "Rollouts",
              used="Restart… a deployment's rollout", docs=f"{_K}kubectl_rollout/kubectl_rollout_restart/", writes=True),
         Call("kubectl delete pod NAME --wait=false", "a pod deleted, its grace period kept", "Deleting",
-             used="Delete… a pod (one no controller makes again only once accepted again)", docs=_cmd("delete"),
-             writes=True),
+             used="Delete… a pod (one no controller makes again only once accepted again); a service's Remove… (its "
+                  "Deployment, Service, Secret and network policies, --ignore-not-found), a throwaway pod after its step, "
+                  "and its claims by Delete its data… alone (asked twice)", docs=_cmd("delete"), writes=True),
         Call("kubectl logs POD --tail N --timestamps", "a container's last lines (-c CONTAINER, --previous for the run "
-             "before)", "Logs and debugging", used="Read a pod's log", docs=_cmd("logs")),
+             "before)", "Logs and debugging", used="Read a pod's log; a service's log (logs deployment/NAME -c PART)",
+             docs=_cmd("logs")),
+        Call("kubectl apply --server-side --field-manager=liminal --force-conflicts -f -", "objects made or changed "
+             "server-side from standard input", "Making and changing objects",
+             used=("a service's objects (the namespace liminal, its claims, Secret, Service, network policies, Deployment "
+                   "and a throwaway pod of its image), their JSON on standard input, a Secret's value there alone, "
+                   + _SVC), docs=_cmd("apply"), writes=True),
+        Call("kubectl annotate deployment/NAME --overwrite KEY=VALUE", "an object's annotations set or taken away",
+             "Making and changing objects",
+             used="an update's revision kept for a rollback (the interface's …-previous), and forgotten, " + _SVC,
+             docs=_cmd("annotate"), writes=True),
+        Call("kubectl patch persistentvolume NAME --type=merge -p JSON", "an object changed by a merge patch",
+             "Making and changing objects",
+             used=("a service's volume set to Retain once bound; set to Delete just before Delete its data… deletes its "
+                   "claim, so that its files go with it"), docs=_cmd("patch"), writes=True),
+        Call("kubectl rollout undo deployment/NAME --to-revision=N", "a deployment's template put back to a revision",
+             "Rollouts", used="Roll back…, and an unhealthy update undone, " + _SVC,
+             docs=f"{_K}kubectl_rollout/kubectl_rollout_undo/", writes=True),
+        Call("kubectl wait --for=CONDITION KIND/NAME --timeout=300s", "until an object's condition holds",
+             "Making and changing objects",
+             used="a claim bound, a throwaway pod ready or done, a stopped service's pods gone", docs=_cmd("wait")),
         Call("kubectl describe pod NAME", "an object in words, with its events", "Reading objects", docs=_cmd("describe")),
         Call("kubectl events", "the cluster's events", "Reading objects", docs=_cmd("events")),
         Call("kubectl apply -f FILE", "objects made or changed from a file", "Making and changing objects", docs=_cmd("apply"),
              writes=True),
         Call("kubectl exec POD -- COMMAND", "a command run in a container", "Logs and debugging", docs=_cmd("exec"),
-             writes=True),
+             writes=True, used=("a service's readable file (cat, its spec names it), an update's backup (tar -c) and a "
+                                "rollback's restore (tar -x) through its own image in a throwaway pod")),
         Call("kubectl port-forward POD PORT", "a local port forwarded to a pod", "Logs and debugging",
              docs=_cmd("port-forward")),
         Call("kubectl top pod", "pods' processor and memory use (the metrics server's)", "Logs and debugging",
@@ -129,14 +161,17 @@ KUBERNETES_API = Api(
     ),
     areas=(
         Area("Core", "core/v1: pods, nodes, namespaces, services, config maps, secrets, volumes, events …", _API + "core/",
-             covered="nodes, namespaces, pods and services read; a pod's log read; a pod deleted"),
+             covered="nodes, namespaces, pods and services read; a pod's log read; a pod deleted; a service's namespace, "
+                     "claims, volumes, Secret, Service, config map and throwaway pods applied and deleted (0.3.0)"),
         Area("Apps", "apps/v1: deployments, replica sets, stateful sets, daemon sets", _API + "apps/",
-             covered="deployments read, scaled (their scale subresource) and restarted (a patch)"),
+             covered="deployments read, scaled (their scale subresource) and restarted (a patch); a service's applied, "
+                     "rolled back and deleted"),
         Area("Version and health", "GET /version, /livez, /readyz", "https://kubernetes.io/docs/reference/using-api/health-checks/",
              covered="each cluster's version"),
         Area("Batch", "jobs and cron jobs", _API + "batch/"),
         Area("Autoscaling", "horizontal pod autoscalers", _API + "autoscaling/"),
-        Area("Networking", "ingresses, network policies, IP addresses", _API + "networking/"),
+        Area("Networking", "ingresses, network policies, IP addresses", _API + "networking/",
+             covered="a service's network policies applied, read and deleted"),
         Area("Storage", "storage classes, CSI drivers and nodes, volume attachments", _API + "storage/"),
         Area("Policy", "pod disruption budgets", _API + "policy/"),
         Area("Rbac", "roles, cluster roles and their bindings", _API + "rbac/"),
@@ -174,10 +209,54 @@ KUBERNETES_API = Api(
         Call("PUT /apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale", "its replicas set", "Apps",
              used="Scale… a deployment", docs=_DEPLOYMENT + "#put-replace-scale", writes=True),
         Call("PATCH /apis/apps/v1/namespaces/{namespace}/deployments/{name}", "a deployment patched (rollout restart: its "
-             "template's kubectl.kubernetes.io/restartedAt)", "Apps", used="Restart… a deployment's rollout",
+             "template's kubectl.kubernetes.io/restartedAt)", "Apps",
+             used="Restart… a deployment's rollout; a service's Deployment applied (server-side), annotated, rolled back",
              docs=_DEPLOYMENT + "#patch-patch", writes=True),
-        Call("DELETE /api/v1/namespaces/{namespace}/pods/{name}", "a pod deleted", "Core", used="Delete… a pod",
-             docs=_POD + "#delete-delete", writes=True),
+        Call("DELETE /api/v1/namespaces/{namespace}/pods/{name}", "a pod deleted", "Core",
+             used="Delete… a pod; a throwaway pod after its step", docs=_POD + "#delete-delete", writes=True),
+        Call("PATCH /apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale", "a deployment's replicas patched",
+             "Apps", used="a service started (1) and stopped (0)", docs=_DEPLOYMENT, writes=True),
+        Call("GET /apis/apps/v1/namespaces/{namespace}/replicasets", "a namespace's replica sets (a deployment's "
+             "revisions)", "Apps", used="rollout undo: the revision put back", docs=_API + "apps/replica-set-v1/"),
+        Call("PATCH /api/v1/namespaces/{name}", "a namespace applied (server-side)", "Core",
+             used="the namespace liminal, made by the first install and never deleted", docs=_API + "core/namespace-v1/",
+             writes=True),
+        Call("PATCH /api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}", "a claim applied (server-side)",
+             "Core", used="a service's claim, made at its install", docs=_CLAIM, writes=True),
+        Call("GET /api/v1/namespaces/{namespace}/persistentvolumeclaims", "a namespace's claims", "Core",
+             used="Liminal's volumes, by their labels", docs=_CLAIM),
+        Call("GET /api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}", "one claim", "Core",
+             used="a claim found from before, its volume's name; kubectl wait until it is bound", docs=_CLAIM),
+        Call("DELETE /api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}", "a claim deleted", "Core",
+             used="Delete its data… and Forget… (asked twice)", docs=_CLAIM, writes=True),
+        Call("GET /api/v1/persistentvolumes/{name}", "one volume", "Core", used="whether a claim's volume is Retain",
+             docs=_API + "core/persistent-volume-v1/"),
+        Call("PATCH /api/v1/persistentvolumes/{name}", "a volume patched", "Core",
+             used="its reclaim policy: Retain once bound, Delete just before its claim is deleted",
+             docs=_API + "core/persistent-volume-v1/", writes=True),
+        Call("PATCH /api/v1/namespaces/{namespace}/secrets/{name}", "a Secret applied (server-side)", "Core",
+             used="a service's secrets, from standard input alone", docs=_API + "core/secret-v1/", writes=True),
+        Call("DELETE /api/v1/namespaces/{namespace}/secrets/{name}", "a Secret deleted", "Core",
+             used="a service's Remove…", docs=_API + "core/secret-v1/", writes=True),
+        Call("PATCH /api/v1/namespaces/{namespace}/services/{name}", "a Service applied (server-side)", "Core",
+             used="a service's ports: a LoadBalancer, else a NodePort", docs=_API + "core/service-v1/", writes=True),
+        Call("DELETE /api/v1/namespaces/{namespace}/services/{name}", "a Service deleted", "Core",
+             used="a service's Remove…", docs=_API + "core/service-v1/", writes=True),
+        Call("PATCH /api/v1/namespaces/{namespace}/configmaps/{name}", "a config map applied (server-side)", "Core",
+             used="a service's seeds, for its seed pod alone", docs=_API + "core/config-map-v1/", writes=True),
+        Call("DELETE /api/v1/namespaces/{namespace}/configmaps/{name}", "a config map deleted", "Core",
+             used="the seeds' config map, once written", docs=_API + "core/config-map-v1/", writes=True),
+        Call("PATCH /api/v1/namespaces/{namespace}/pods/{name}", "a pod applied (server-side)", "Core",
+             used="a throwaway pod of a service's image: a seed, a backup, a restore, a stopped service's file",
+             docs=_POD, writes=True),
+        Call("PATCH /apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies/{name}", "a network policy applied "
+             "(server-side)", "Networking", used="a service's own policy and its ports'", docs=_POLICY, writes=True),
+        Call("GET /apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies", "a namespace's network policies",
+             "Networking", used="a service's segment", docs=_POLICY),
+        Call("GET /apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies/{name}", "one network policy",
+             "Networking", used="a service's network found from before", docs=_POLICY),
+        Call("DELETE /apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies/{name}", "a network policy "
+             "deleted", "Networking", used="a service's Remove…", docs=_POLICY, writes=True),
         Call("GET /api/v1/namespaces/{namespace}/pods/{name}/log", "a container's log", "Core", used="Read a pod's log",
              docs=_POD + "#get-read-log"),
         Call("GET /api/v1/watch/pods", "pods watched as they change", "Core", docs=_POD + "#get-watch-list-all-namespaces"),
@@ -185,9 +264,9 @@ KUBERNETES_API = Api(
         Call("POST /apis/apps/v1/namespaces/{namespace}/deployments", "a deployment made", "Apps",
              docs=_DEPLOYMENT + "#post-create", writes=True),
         Call("DELETE /apis/apps/v1/namespaces/{namespace}/deployments/{name}", "a deployment deleted", "Apps",
-             docs=_DEPLOYMENT + "#delete-delete", writes=True),
+             used="a service's Remove…", docs=_DEPLOYMENT + "#delete-delete", writes=True),
         Call("POST /api/v1/namespaces/{namespace}/pods/{name}/exec", "a command run in a container", "Core",
-             docs=_POD, writes=True),
+             used="a service's readable file, backup and restore (kubectl exec)", docs=_POD, writes=True),
         Call("POST /api/v1/namespaces/{namespace}/pods/{name}/eviction", "a pod evicted (as drain does)", "Core",
              docs=_POD, writes=True),
     ),
