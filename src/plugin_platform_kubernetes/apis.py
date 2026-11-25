@@ -104,7 +104,8 @@ KUBECTL_CLI = Api(
                    "bare Pod, and throwaway pods of its image), their JSON on standard input, a Secret's value there "
                    "alone, never a namespace, " + _SVC), docs=_cmd("apply"), writes=True),
         Call("kubectl create namespace NAME", "a namespace made", "Making and changing objects",
-             used="a namespace you named for Liminal's services, made on your second confirmation on the page alone",
+             used=("a namespace you named for Liminal's services (a second confirmation when you set it), made by the "
+                   "first install there on that plan's own accept_namespace alone (0.3.1)"),
              docs=_cmd("create"), writes=True),
         Call("kubectl patch persistentvolume NAME --type=merge -p JSON", "an object changed by a merge patch",
              "Making and changing objects",

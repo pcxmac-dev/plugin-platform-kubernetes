@@ -3,9 +3,14 @@
 things before creating instances"): `KubeRuntime`, one context's mechanism, and `Cluster`, what its nodes say.
 
 Nothing of the cluster's is guessed: the namespace, the storage class and each service's claim size are the user's,
-set on the plugin's page for each context (kept through the login) before any plan there. No namespace is ever made,
-labelled or deleted here (one you name that does not exist is made only on your own second confirmation, on the page);
-one holding objects that are not Liminal's is refused.
+set on the plugin's page for each context (since 0.3.1 liminal-libs 1.95.0's settings: kept through the login) before
+any plan there. No namespace is ever labelled or deleted here: one you name that is not there (a second confirmation on
+the page when you set it) is made by the first install there, asked as that plan's own `accept_namespace`, and by
+nothing else; one holding objects that are not Liminal's is refused.
+
+Since 0.3.1 its network is said in the library's words (`network_want`): its pods' range as found, the cluster giving
+the addresses, shared by every service, no route; `pull` answers `containers.PULLED_BY_ENGINE` (the kubelet pulls by
+digest); a seed asks the image's shell (`ImagePin.has_shell`).
 
 Every object is given with `kubectl apply --server-side --field-manager=liminal --force-conflicts -f -`, its JSON on
 standard input (a Secret's value travels there alone, never on a command line), in that namespace. For each part of a
@@ -211,17 +216,28 @@ class KubeRuntime(Runtime):
     mechanism = "kubernetes"
 
     def __init__(self, call: Callable, context: str, cluster: Cluster, settings: Settings, *, wsl: str = "",
-                 where_data: str = ""):
+                 where_data: str = "", make_namespace: bool = False, digest_pull: bool = False):
         if settings.missing():
             raise Refusal(f"{context}: {settings.missing()}")
         self._call, self.context, self.cluster, self.settings = call, context, cluster, settings
         self.namespace = settings.namespace
         self.wsl, self.where_data = wsl, where_data
         self._services: list | None = None
+        # 0.3.1: an approved install whose plan asked accept_namespace makes the namespace you set before its first
+        # change (and nothing else ever makes one)
+        self.make_namespace = bool(make_namespace)
+        self._ns_ready = False
+        # 0.3.1: liminal-libs 1.95.0's update takes no PULLED_BY_ENGINE (its own digest check, unlike install's and an
+        # added part's): an update's work is handed a runtime whose pull answers the pinned digest, as 0.3.0's did
+        self.digest_pull = bool(digest_pull)
 
     # -- kubectl -------------------------------------------------------------------------------------------------------
     def run(self, *args, ns: bool = True, change: bool = False, timeout: float = READ_S, check: bool = True,
             stdin: bytes | None = None, binary: bool = False, out: str | None = None):
+        if change and self.make_namespace and not self._ns_ready:
+            self._ns_ready = True
+            if self._get("namespace", self.namespace, ns=False) is None:
+                self.run("create", "namespace", self.namespace, ns=False, change=True, timeout=CHANGE_S)
         argv = [f"--context={self.context}", CHANGE if change else READ, *(("-n", self.namespace) if ns else ()),
                 *map(str, args)]
         code, stdout, stderr = self._call(*argv, timeout=timeout, stdin=stdin, binary=binary, out=out)
@@ -270,13 +286,21 @@ class KubeRuntime(Runtime):
         return {"name": name, "namespace": self.namespace, "labels": klabels(sid, kind, part),
                 "annotations": dict(ann or {"liminal.service": sid})}
 
-    # -- the namespace you set: never made here, never another's ---------------------------------------------------------
+    # -- the namespace you set: made by an install on its own accept alone, never another's ---------------------------
+    def namespace_there(self) -> bool:
+        """Whether the namespace you set is on the cluster now."""
+        return self._get("namespace", self.namespace, ns=False) is not None
+
+    def gone_words(self) -> str:
+        return (f"the namespace {self.namespace} is not there: only an install makes it (on its own second confirmation, "
+                "accept_namespace)")
+
     def namespace_words(self) -> str:
-        """Why the namespace you set cannot take a service now ("" when it can): it is not there, or it holds objects
-        that are not Liminal's (refused, never shared: the stricter of the two paths)."""
-        if self._get("namespace", self.namespace, ns=False) is None:
-            return (f"the namespace {self.namespace} is not there: set it again on this cluster's page, which makes it "
-                    "on your second confirmation")
+        """Why the namespace you set cannot take a service now ("" when it can): it holds objects that are not
+        Liminal's (refused, never shared: the stricter of the two paths). One that is not there is no reason here: an
+        install makes it, asked as its own accept (the plugin's more_accepts); any other plan is refused there."""
+        if not self.namespace_there():
+            return ""
         others = others_in(self._items(ANOTHERS))
         if others:
             return (f"the namespace {self.namespace} holds what is not Liminal's ({', '.join(others[:4])}"
@@ -292,6 +316,9 @@ class KubeRuntime(Runtime):
             ns = self.namespace_words()
             if ns:
                 aspects["namespace"] = Aspect("cannot", ns)
+            elif not self.namespace_there():
+                aspects["namespace"] = Aspect("exact", f"the namespace {self.namespace} is not there yet: an install "
+                                                       "makes it first, asked as its own second confirmation")
             if spec.volumes() and not SIZE.match(str(self.settings.sizes.get(spec.sid) or "")):
                 aspects["volumes"] = Aspect("cannot", f"set the claim size of {spec.sid} for {self.context} on its "
                                                       "page first")
@@ -300,9 +327,9 @@ class KubeRuntime(Runtime):
                     aspects["image"] = Aspect("cannot", "this cluster's nodes run Linux images alone")
                 elif not any(x.split("/")[1] == c.arch for x in p.image.platforms):
                     aspects["image"] = Aspect("cannot", f"{p.image.ref} is not published for {c.arch}")
-                if p.seeds and not p.image.tar:
-                    aspects["seeds"] = Aspect("cannot", f"{p.image.ref} is pinned without tar: a seed is written by a "
-                                                        "pod of its own image, which needs a shell")
+                if p.seeds and not p.image.has_shell:  # 0.3.1: its shell, or its tar where that is not said
+                    aspects["seeds"] = Aspect("cannot", f"{p.image.ref} is pinned without a shell: a seed is written by "
+                                                        "a pod of its own image, which needs one")
             aspects.setdefault("image", Aspect("exact"))
             aspects["pull"] = Aspect("differs", "the kubelet pulls each image by its digest as its pod starts: no "
                                                 "download ahead, and its lines are the pod's own")
@@ -326,8 +353,9 @@ class KubeRuntime(Runtime):
                                                    "(it stays down, its exit and last lines on the page)")
             aspects["network"] = Aspect("differs", "its pods take the cluster's own addresses ("
                                                    + (", ".join(c.pod_cidrs) or "its pod range")
-                                                   + "), not the subnet the firewall hands out; a NetworkPolicy keeps "
-                                                     "other pods out where the cluster's network enforces it")
+                                                   + "), which the firewall reserves as they are (it hands out none, "
+                                                     "routes none); a NetworkPolicy keeps other pods out where the "
+                                                     "cluster's network enforces it")
         return Fit.judged(aspects)
 
     def _parts(self) -> tuple[list[dict], dict[str, dict]]:
@@ -421,7 +449,16 @@ class KubeRuntime(Runtime):
         nets = [s["network"] for s in self.segments() if s.get("sid") == sid]
         return {"images": images, "containers": containers, "volumes": volumes, "networks": sorted(nets),
                 "namespace": self.namespace, "storage_class": self.settings.storage_class,
-                "size": str(self.settings.sizes.get(sid) or "")}
+                "size": str(self.settings.sizes.get(sid) or ""), "namespace_there": self.namespace_there()}
+
+    def network_want(self, spec: ServiceSpec | None, sid: str) -> dict:
+        """0.3.1 (liminal-libs 1.95.0, N27 a): its pods take the cluster's own addresses: the pods' range as found
+        (the first IPv4 one its nodes say), the cluster giving the addresses, shared by every service, no route. Nothing
+        said while its nodes say no range (the firewall's own way)."""
+        found = next((x for x in self.cluster.pod_cidrs if ":" not in str(x)), "")
+        if not found:
+            return {}
+        return {"found": str(found), "assigns": "kubernetes", "shared": True, "route": False}
 
     def has_image(self, pin: ImagePin) -> bool:
         return any(n.endswith("@" + pin.digest) for n in self.cluster.images)
@@ -495,9 +532,12 @@ class KubeRuntime(Runtime):
     # -- what it changes, inside an approved plan's work alone ------------------------------------------------------------
     def pull(self, pin: ImagePin, line, cancelled) -> str:
         """No download ahead on Kubernetes: the kubelet pulls `<ref>@<digest>` as the pod starts, which a registry can
-        answer with that digest's content alone."""
-        line(f"{pin.ref}: the kubelet pulls it by its digest as its pod starts (no download ahead here)")
-        return pin.digest
+        answer with that digest's content alone. 0.3.1: said so in the library's word (containers.PULLED_BY_ENGINE),
+        never as a digest checked here (an update's alone answers the pinned digest: `digest_pull`)."""
+        if self.digest_pull:
+            line(f"{pin.ref}: the kubelet pulls it by its digest as its pod starts (no download ahead here)")
+            return pin.digest
+        return C.PULLED_BY_ENGINE
 
     def make_volume(self, name: str, labels: Mapping) -> bool:
         found = self._get("persistentvolumeclaim", name)
@@ -719,13 +759,20 @@ class KubeRuntime(Runtime):
 
     def remove(self, container: str) -> None:
         """The part (its Pod and its ConfigMap); never a claim. Its Service, Secret and ports' policy go with the last
-        of its current and previous ConfigMaps."""
+        of its current and previous ConfigMaps; and (0.3.1) the service's own NetworkPolicy with its last part: its
+        network is said shared (the pods' range), so the base never drops it, and the policy is the service's alone."""
         name, previous = split(container)
         other = name if previous else name + SUFFIX
+        cm = self._get("configmap", container)
+        sid = annotations(cm).get("liminal.service", "") if cm is not None and is_liminal(cm) else ""
         targets = [f"configmap/{container}"] + ([] if previous else [f"pod/{name}"])
         if self._get("configmap", other) is None:
             targets += [f"service/{name}", f"secret/{name}", f"networkpolicy/{name}"]
         self._delete(*targets)
+        if sid and not any(annotations(x).get("liminal.service") == sid
+                           for x in self._items("configmaps", selector(kind="service"))):
+            self.run("delete", "networkpolicy", C.network_name(sid), "--ignore-not-found", change=True,
+                     timeout=CHANGE_S)
 
     def drop_volumes(self, names) -> None:
         """Each claim deleted, its volume set to Delete first, so that its provisioner deletes its files with it."""

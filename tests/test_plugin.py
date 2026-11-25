@@ -164,9 +164,9 @@ def two_clusters():
     return Kubectl(**{"kind-liminal": FakeCluster(), "docker-desktop": FakeCluster(answering=False, server="kubernetes.docker.internal:6443")})
 
 
-# 0.3.0's: the base's, then the clusters' settings for services (its own)
-SERVICE_TABLES = ["Liminal's services", "Waiting for your answer", "Service plugins", "Kept data", "Clusters for services"]
-SERVICE_FORMS = ("approve", "decline", "grant", "revoke", "forget", "cluster", "claim_size")
+# the base's; and since 0.3.1 its settings as the base draws them (Yours to define, Set…), in place of its own
+SERVICE_TABLES = ["Liminal's services", "Waiting for your answer", "Service plugins", "Kept data", "Yours to define"]
+SERVICE_FORMS = ("approve", "decline", "grant", "revoke", "forget", "setting")
 
 
 def own_forms(s: dict) -> list[dict]:
@@ -381,7 +381,7 @@ def test_what_was_read_is_kept_nothing_runs_on_its_own_and_detached_it_is_forgot
                                        "hosting", "hosted", "hosted_logs", "exposures", "plan_words", "service_work",
                                        "service_plan", "approve_plan", "decline_plan", "apply_plan", "service_cancel",
                                        "hosted_file", "release_owned", "grant_service", "revoke_service", "forget_volume",
-                                       "segments", "set_cluster", "set_claim_size"}
+                                       "segments", "set_target_setting"}  # 0.3.1: liminal-libs 1.95.0's settings
     p.status()
     n = len(k.calls)
     t[0] += 29

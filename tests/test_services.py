@@ -16,7 +16,7 @@ import pytest
 from kubefake import FakeKube, kind_node, tar_of
 from liminal_libs.apps import App, asking
 from liminal_libs.apps.asking import AskRefused
-from liminal_libs.instances import Refusal
+from liminal_libs.instances import Refusal, Store
 from liminal_libs.machines import standins
 from liminal_libs.machines.containers import ServiceSpec
 from liminal_libs.machines.standins import ServiceOwner, StandInNetworkHost, StandInWsl
@@ -105,10 +105,14 @@ class World:
             return self.app.ask(plugin, hook, *args)
 
     def configure(self, namespace=NS, storage_class="local-path", size="20Gi", create=False):
-        """What the user sets on the page for the cluster first."""
-        self.page("kubernetes", "set_cluster", self.target, namespace, storage_class, create)
+        """What the user sets on the page for the cluster first (0.3.1: liminal-libs 1.95.0's set_target_setting)."""
+        self.set("namespace", namespace, confirm=create)
+        self.set("storage_class", storage_class)
         if size:
-            self.page("kubernetes", "set_claim_size", self.target, "jenkins/ci", size)
+            self.set("size", size, "jenkins/ci")
+
+    def set(self, setting, value, service="", confirm=False, target=None):
+        return self.page("kubernetes", "set_target_setting", target or self.target, setting, value, service, confirm)
 
     def grant(self, plugin="jenkins", configure=True):
         if configure:
@@ -129,7 +133,7 @@ class World:
         for a in plan["approve"]:
             words = self.page(a["plugin"], "plan_words", a["plan"])
             needed = {x["name"] for x in words["accepts"]}
-            order = standins._ACCEPT_ORDER[a["plugin"] == "kubernetes"]
+            order = words.get("approve_args") or standins._ACCEPT_ORDER[a["plugin"] == "kubernetes"]  # its own after
             self.page(a["plugin"], "approve_plan", a["plan"], *[k in needed for k in order])
         return plan, self.wait(who.call("apply_plan", plan["plan"])["work"], who=who)
 
@@ -162,7 +166,10 @@ def test_until_you_set_the_clusters_namespace_every_plan_is_refused(world):
     world.grant(configure=False)
     t = world.jenkins.call("hosting", "jenkins", {"linux": spec()})["targets"][0]
     assert "set this cluster's namespace on its page first" in t["fit"]["takes"]
-    with pytest.raises(Refusal, match="set this cluster's namespace on its page first"):
+    assert t["unset"] == ["Namespace", "Storage class"]  # 0.3.1: the base's words for what is not set
+    assert [s["name"] for s in t["settings"]] == ["namespace", "storage_class", "size"]
+    with pytest.raises(Refusal, match="set Namespace, Storage class, Claim size for default \\(jenkins/ci\\) on "
+                                      "Kubernetes's page first: Liminal picks none of them for you"):
         world.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "default", {})
     assert world.fake.changes() == []
 
@@ -170,54 +177,84 @@ def test_until_you_set_the_clusters_namespace_every_plan_is_refused(world):
 def test_until_you_set_its_claim_size_a_service_with_data_is_refused(world):
     world.configure(size="")
     world.grant(configure=False)
-    with pytest.raises(Refusal, match="set the claim size of jenkins/ci for default on its page first"):
+    fit = world.jenkins.call("hosting", "jenkins", {"linux": spec()})["targets"][0]["fit"]  # its fit says so too
+    assert fit["parts"]["volumes"]["fit"] == "cannot" and "set the claim size of jenkins/ci" in fit["takes"]
+    with pytest.raises(Refusal, match="set Claim size for default \\(jenkins/ci\\) on Kubernetes's page first"):
         world.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "default", {})
-    with pytest.raises(KubeRefusal, match="whole number of Mi, Gi or Ti"):
-        world.page("kubernetes", "set_claim_size", "default", "jenkins/ci", "lots")
+    with pytest.raises(Refusal, match="whole number of Mi, Gi or Ti"):
+        world.set("size", "lots", "jenkins/ci")
+    with pytest.raises(Refusal, match="whole number of Mi, Gi or Ti"):  # its own, stricter than the library's
+        world.set("size", "1234567Gi", "jenkins/ci")
 
 
-def test_a_namespace_you_name_that_is_not_there_is_made_only_once_you_accept_it(world):
-    with pytest.raises(KubeRefusal, match="has no namespace liminal-ci") as e:
-        world.page("kubernetes", "set_cluster", "default", "liminal-ci", "local-path", False)
-    assert e.value.accept == "create" and world.fake.changes() == []
-    world.page("kubernetes", "set_cluster", "default", "liminal-ci", "local-path", True)
-    assert [c["args"] for c in world.fake.calls if c["verb"] == "create"] == [["create", "namespace", "liminal-ci"]]
+def test_a_namespace_you_name_that_is_not_there_is_kept_on_a_second_confirmation_and_made_by_an_install(world):
+    with pytest.raises(Refusal, match="has no namespace liminal-ci") as e:
+        world.set("namespace", "liminal-ci")
+    assert e.value.accept == "confirm" and world.fake.changes() == []
+    assert world.k8s.settings_of("default").namespace == ""
+    world.configure(namespace="liminal-ci", create=True)
     assert world.k8s.settings_of("default").namespace == "liminal-ci"
-    assert "KUBERNETES_CLUSTERS" in [k for k, _ in world.k8s.KEEPS]
+    assert "create" not in world.fake.verbs()  # 0.3.1: setting it makes nothing
+    assert {"KUBERNETES_CLUSTERS", "KUBERNETES_TARGET_SETTINGS"} <= {k for k, _ in world.k8s.KEEPS}
+    world.grant(configure=False)
+    plan = world.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "default", {})
+    made = next(a for a in plan["accepts"] if a["name"] == "accept_namespace")
+    assert "liminal-ci is not on default: this install makes it first" in made["words"]
+    assert world.page("kubernetes", "plan_words", plan["plan"])["approve_args"][-1] == "accept_namespace"
+    with pytest.raises(Refusal, match="namespace"):  # approved only with its own accept
+        world.page("kubernetes", "approve_plan", plan["plan"], True, False, True, False, False, False, False)
+    _, end = world.carry("install", spec(), target="default")
+    assert end["ok"], end
+    creates = [i for i, c in enumerate(world.fake.calls) if c["verb"] == "create"]
+    assert [world.fake.calls[i]["args"] for i in creates] == [["create", "namespace", "liminal-ci"]]
+    first_change = next(i for i, c in enumerate(world.fake.calls) if c["verb"] in ("apply", "patch", "delete", "wait"))
+    assert creates[0] < first_change  # made before anything else is
+    plan = world.jenkins.call("service_plan", "stop", "jenkins/ci", None, "", {})
+    assert "accept_namespace" not in [a["name"] for a in plan["accepts"]]  # there now: asked no more
 
 
 def test_a_namespace_holding_anothers_objects_is_refused_never_shared(world):
     world.fake.objects[("Service", "default", "kubernetes")] = {"kind": "Service", "metadata": {
         "name": "kubernetes", "namespace": "default"}, "spec": {}}
-    with pytest.raises(KubeRefusal, match="holds what is not Liminal's \\(service/kubernetes\\)"):
-        world.page("kubernetes", "set_cluster", "default", "default", "local-path", True)
+    with pytest.raises(Refusal, match="holds what is not Liminal's \\(service/kubernetes\\)"):
+        world.set("namespace", "default", confirm=True)
     assert world.k8s.settings_of("default").namespace == "" and world.fake.changes() == []
 
 
-def test_a_plan_reads_the_namespace_again_and_refuses_it_gone_or_shared(world):
+def test_a_plan_reads_the_namespace_again_and_refuses_it_shared_and_any_but_an_install_where_it_is_gone(world):
     world.grant()
     world.fake.objects[("Deployment", NS, "theirs")] = {"kind": "Deployment", "metadata": {"name": "theirs",
                                                                                           "namespace": NS}}
     with pytest.raises(Refusal, match=r"holds what is not Liminal's \(deployment/theirs\)"):
         world.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "default", {})
     del world.fake.objects[("Deployment", NS, "theirs")]
+    world.carry("install", spec(), target="default")
     del world.fake.objects[("Namespace", None, NS)]
-    with pytest.raises(Refusal, match=f"the namespace {NS} is not there"):
-        world.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "default", {})
-    assert world.fake.changes() == []
+    before = len(world.fake.changes())
+    with pytest.raises(Refusal, match=f"the namespace {NS} is not there: only an install makes it"):
+        world.jenkins.call("service_plan", "stop", "jenkins/ci", None, "", {})
+    assert len(world.fake.changes()) == before
 
 
 def test_a_storage_class_that_is_not_there_is_refused(world):
-    with pytest.raises(KubeRefusal, match="no storage class fast-nvme"):
-        world.page("kubernetes", "set_cluster", "default", NS, "fast-nvme", False)
+    with pytest.raises(Refusal, match="no storage class fast-nvme"):
+        world.set("storage_class", "fast-nvme")
+    with pytest.raises(Refusal, match="not a storage class's name"):
+        world.set("storage_class", "Not_A_Name")
+    with pytest.raises(Refusal, match="not a namespace's name"):
+        world.set("namespace", "Not_A_Name", confirm=True)
 
 
 def test_another_namespace_is_refused_while_services_are_in_the_one_set(world):
     world.grant()
     world.carry("install", spec(), target="default")
-    with pytest.raises(KubeRefusal, match="holds Liminal's services"):
-        world.page("kubernetes", "set_cluster", "default", "liminal-ci", "local-path", True)
-    assert "create" not in world.fake.verbs()
+    with pytest.raises(Refusal, match="holds Liminal's services"):
+        world.set("namespace", "liminal-ci", confirm=True)
+    with pytest.raises(Refusal, match="before it is cleared"):  # 0.3.1: nor cleared while they are there
+        world.set("namespace", "")
+    with pytest.raises(Refusal, match="before it is cleared"):
+        world.set("storage_class", "")
+    assert world.k8s.settings_of("default").namespace == NS and "create" not in world.fake.verbs()
 
 
 def test_an_install_applies_its_manifests_on_standard_input(world):
@@ -347,8 +384,8 @@ def test_a_cluster_on_another_machine_never_hosts_a_service(tmp_path):
     t = w.jenkins.call("hosting", "jenkins", {"linux": spec()})["targets"][0]
     assert (t["here"], t["state"]) == (False, "not here") and "stays on this machine" in t["why"]
     assert t["fit"]["takes"]
-    with pytest.raises(KubeRefusal, match="on another machine"):
-        w.page("kubernetes", "set_cluster", "vps", NS, "local-path", True)
+    with pytest.raises(Refusal, match="on another machine"):
+        w.set("namespace", NS, confirm=True)
     with pytest.raises(Refusal):
         w.jenkins.call("service_plan", "install", "jenkins/ci", spec(), "vps", {})
     assert w.fake.calls == []  # its nodes are not even read
@@ -358,8 +395,8 @@ def test_its_own_changes_are_its_pages_alone(world):
     for hook, args in (("choose_context", ("default",)), ("choose_namespace", ("liminal",)),
                        ("scale", ("default", "liminal/web", 2)), ("restart", ("default", "liminal/web")),
                        ("delete_pod", ("default", "liminal/web-1")),
-                       ("set_cluster", ("default", NS, "local-path", True)),
-                       ("set_claim_size", ("default", "jenkins/ci", "20Gi"))):
+                       ("set_target_setting", ("default", "namespace", NS, "", True)),
+                       ("set_target_setting", ("default", "size", "20Gi", "jenkins/ci", False))):
         with pytest.raises(AskRefused):
             world.jenkins.call(hook, *args)
     assert world.k8s.settings_of("default").namespace == ""
@@ -440,12 +477,17 @@ def test_a_seed_needs_a_shell_in_its_image(world):
         world.jenkins.call("service_plan", "install", "jenkins/ci", seeded, "default", {})
 
 
-def test_the_page_lists_services_plans_plugins_kept_data_and_its_clusters(world):
+def test_the_page_lists_services_plans_plugins_kept_data_and_yours_to_define(world):
     s = world.page("kubernetes", "status")
     assert [t["title"] for t in s["tables"]][-5:] == ["Liminal's services", "Waiting for your answer", "Service plugins",
-                                                      "Kept data", "Clusters for services"]
-    assert {"approve", "decline", "grant", "revoke", "forget", "cluster", "claim_size"} <= {f["id"] for f in s["forms"]}
-    assert s["tables"][-1]["rows"][0][:4] == ["default", "not set", "not set", "none set"]
+                                                      "Kept data", "Yours to define"]
+    assert {"approve", "decline", "grant", "revoke", "forget", "setting"} <= {f["id"] for f in s["forms"]}
+    rows = s["tables"][-1]["rows"]
+    assert [(r[0], r[1]["text"], r[2]) for r in rows] == [("default", "Namespace", "not set"),
+                                                          ("default", "Storage class", "not set"),
+                                                          ("default", "Claim size", "not set")]
+    accept = next(f for f in s["forms"] if f["id"] == "approve")["fields"]
+    assert "accept_namespace" in [x.get("name") for x in accept]  # its own accept, asked on the page as the base's are
 
 
 def test_the_conformance_sequence_runs_on_k3s_in_wsl(world):
@@ -531,7 +573,8 @@ def service_flow(tmp_path) -> FakeKube:
     w.carry("remove")
     w.carry("delete_data", options={"backups": "delete"})
     w.jenkins.call("segments")
-    w.page("kubernetes", "set_cluster", "default", NS, "local-path", False)
+    w.set("namespace", NS)
+    w.set("storage_class", "local-path")
     return w.fake
 
 
@@ -575,3 +618,76 @@ def test_a_plain_stand_in_runner_never_runs_a_service_command_for_real(tmp_path)
         w.k8s._service_command(["kubectl", "apply"], 5, stdin=b"{}")
     with pytest.raises(KubeRefusal, match="takes no standard input"):
         w.k8s._service_command(["wsl", "-d", "Liminal-Ubuntu", "--exec", "kubectl", "get"], 5)
+
+
+# -- 0.3.1: liminal-libs 1.95.0's hooks ------------------------------------------------------------------------------------
+OLD = {"v": 1, "contexts": {"default": {"namespace": NS, "storage_class": "local-path", "sizes": {"jenkins/ci": "20Gi"}}}}
+
+
+def test_what_0_3_0_kept_is_read_and_moved_whole_when_a_setting_is_set_again(world):
+    Store("KUBERNETES_CLUSTERS", lambda: world.k8s.login).put(json.dumps(OLD))
+    assert world.k8s.settings_of("default") == S.Settings(NS, "local-path", {"jenkins/ci": "20Gi"})
+    row = world.jenkins.call("hosting", "jenkins", {"linux": spec()})["targets"][0]
+    assert row["unset"] == [] and {s["name"]: s["value"] for s in row["settings"]} == {
+        "namespace": NS, "storage_class": "local-path", "size": ""}
+    world.grant(configure=False)
+    _, end = world.carry("install", spec(), target="default")  # planned on what 0.3.0 kept
+    assert end["ok"], end
+    world.set("size", "5Gi", "gocd/ci")
+    kept = json.loads(Store("KUBERNETES_TARGET_SETTINGS", lambda: world.k8s.login).text())
+    assert kept["targets"]["default"] == {"namespace": NS, "storage_class": "local-path",
+                                          "size": {"jenkins/ci": "20Gi", "gocd/ci": "5Gi"}}
+    assert json.loads(Store("KUBERNETES_CLUSTERS", lambda: world.k8s.login).text()) == OLD  # left as it was
+    world.set("size", "", "jenkins/ci")  # moved: what you clear stays cleared
+    assert world.k8s.settings_of("default").sizes == {"gocd/ci": "5Gi"}
+
+
+def test_its_network_is_the_pods_range_reserved_as_it_is_and_shared(world):
+    world.grant()
+    rt = world.k8s.runtime_of(world.k8s.target("default"))
+    assert rt.network_want(None, "jenkins/ci") == {"found": "10.42.0.0/24", "assigns": "kubernetes", "shared": True,
+                                                   "route": False}
+    assert S.KubeRuntime(rt._call, "default", S.Cluster(), rt.settings).network_want(None, "jenkins/ci") == {}
+    plan, end = world.carry("install", spec(), target="default")
+    assert end["ok"], end
+    a = next(x for x in world.firewall._book.all() if x.sid == "jenkins/ci")
+    assert (a.prefix, a.found, a.shared, a.assigns, a.addresses) == ("10.42.0.0/24", True, True, "kubernetes", {})
+    assert not any(s["kind"] == "route" for steps in world.firewall.ran for s in steps)
+    world.set("size", "20Gi", "jenkins/two")
+    two = spec(host=8090)
+    two["name"] = "two"
+    plan = world.jenkins.call("service_plan", "install", "jenkins/two", two, "default", {})
+    assert plan.get("plan") and not plan.get("refused"), plan  # the one range, reserved for both
+    world.carry("remove")
+    assert world.fake.find("NetworkPolicy", NS, "liminal-jenkins-ci") is None  # its own policy, with its last part
+
+
+def test_a_pull_is_the_kubelets_said_so(world):
+    world.grant()
+    rt = world.k8s.runtime_of(world.k8s.target("default"))
+    from liminal_libs.machines import containers
+
+    assert rt.pull(ServiceSpec.of(spec()).parts[0].image, lambda line: None, lambda: False) == containers.PULLED_BY_ENGINE
+    _, end = world.carry("install", spec(), target="default")
+    assert any("pulled by its engine by its digest when it is made" in line for line in end["lines"])
+    assert not any("the digest checked" in line for line in end["lines"])
+
+
+def test_a_seed_asks_the_images_shell(world):
+    world.grant()
+    rt = world.k8s.runtime_of(world.k8s.target("default"))
+    seeded = spec(seeds=[{"volume": "home", "path": "a.txt", "text": "x"}])
+    seeded["parts"][0]["image"]["shell"] = False  # tar, and no shell: a seed's pod cannot run
+    assert rt.fit(ServiceSpec.of(seeded)).parts["seeds"].fit == "cannot"
+    seeded["parts"][0]["image"].update(shell=True, tar=False)  # a shell said, its tar not: a seed's pod runs
+    assert "seeds" not in rt.fit(ServiceSpec.of(seeded)).parts
+
+
+def test_a_volume_that_needs_more_than_the_claim_size_you_set_is_refused(world):
+    world.grant()
+    big = spec()
+    big["parts"][0]["volumes"][0]["least"] = 30 << 30
+    with pytest.raises(Refusal, match="Claim size on default is 20Gi, and jenkins/ci's home needs 30,720 MiB at least"):
+        world.jenkins.call("service_plan", "install", "jenkins/ci", big, "default", {})
+    world.set("size", "40Gi", "jenkins/ci")
+    assert world.jenkins.call("service_plan", "install", "jenkins/ci", big, "default", {})["plan"]

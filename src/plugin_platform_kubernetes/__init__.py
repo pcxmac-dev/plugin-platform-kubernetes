@@ -41,9 +41,12 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
+from liminal_libs.instances import Refusal as Refused
 from liminal_libs.instances import Store
+from liminal_libs.machines import containers as C
 from liminal_libs.machines.containerhost import ContainerHost, Outside
-from liminal_libs.machines.containers import Target
+from liminal_libs.machines.containers import Setting, Target
+from liminal_libs.machines.plans import Accept
 from liminal_libs.machines.plugin import liminal_scoped
 from liminal_libs.machines.wsl import WslDistribution
 
@@ -52,7 +55,7 @@ from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, context
                       moment, node_view, pod_view, service_run, service_view, span, version_of, words)
 from .services import ANOTHERS, SIZE, Cluster, KubeRuntime, Settings, is_here, others_in
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
 PROBE = "--request-timeout=5s"  # a cluster that does not answer in this long is said not to answer
 READ = "--request-timeout=15s"
@@ -67,6 +70,8 @@ ROWS = 200  # a table's rows at most
 KINDS = ("nodes", "namespaces", "pods", "deployments", "services")
 KIND_OF = {"Node": "nodes", "Namespace": "namespaces", "Pod": "pods", "Deployment": "deployments", "Service": "services"}
 CLUSTER_WIDE = ("nodes", "namespaces")
+ACCEPT_NAMESPACE = "accept_namespace"  # 0.3.1: the install that makes the namespace you set (MORE_ACCEPTS)
+OLD_SETTINGS = "KUBERNETES_CLUSTERS"  # 0.3.0's settings, read until a cluster's are set again (then moved)
 NO_KUBECTL = ("no kubectl: a local cluster can be made with k3s or kind inside Liminal-Ubuntu, or with Docker Desktop's "
               "Kubernetes (which brings kubectl)")
 
@@ -148,6 +153,7 @@ class _Runtime:
         self.namespace: str | None = None
         self.clusters: dict = {}  # a context's key -> (when, its Cluster or None, why not): its nodes, read for services
         self.full = False  # whether the targets the base keeps were read with their clusters' nodes
+        self.local = threading.local()  # 0.3.1: make_ns, the target whose approved install makes its namespace now
 
 
 def cell(text, sub=None):
@@ -207,12 +213,25 @@ class KubernetesPlugin(ContainerHost):
     ICON = "kubernetes"  # Kubernetes' helm (liminal-libs 1.33.0's icons.js)
     SECTION = "virtualization"  # drawn under the platform's Virtualization plugins (liminal-platform 0.26.0)
     RUNTIME = "kubernetes"
-    HOOKS = (*ContainerHost.HOOKS, "choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs",
-             "set_cluster", "set_claim_size")
+    # 0.3.1: set_cluster and set_claim_size moved onto liminal-libs 1.95.0's set_target_setting (SETTING_HOOKS)
+    HOOKS = (*ContainerHost.HOOKS, *ContainerHost.SETTING_HOOKS, "choose_context", "choose_namespace", "refresh", "scale",
+             "restart", "delete_pod", "logs")
     READ_HOOKS = ("refresh", "logs")  # its own reads, declared (0.3.0) beside the base's
     # its own changes, from its page alone (0.3.0; the networking design's §8.1, N1 a): no other plugin asks them
-    PAGE_ONLY_HOOKS = ("choose_context", "choose_namespace", "scale", "restart", "delete_pod", "set_cluster",
-                       "set_claim_size")
+    PAGE_ONLY_HOOKS = ("choose_context", "choose_namespace", "scale", "restart", "delete_pod",
+                       *ContainerHost.SETTING_HOOKS)
+    # 0.3.1: what you define for each cluster before any instance (the user, 2026-11-25: "user has to define these
+    # things before creating instances"): liminal-libs 1.95.0's settings, none picked for you
+    TARGET_SETTINGS = (
+        Setting("namespace", "Namespace", about=("one of Liminal's alone: a namespace holding anything else is refused; "
+                                                 "one that is not there is made by the first install, on your accept"),
+                example="liminal-ci"),
+        Setting("storage_class", "Storage class", about="the storage class its claims ask for (one the cluster has)",
+                kind="choice", example="local-path"),
+        Setting("size", "Claim size", about="what each claim of that service asks for (Mi, Gi or Ti)", kind="size",
+                per_service=True, example="20Gi"))
+    # 0.3.1: an install on a namespace that is not there makes it, on this second confirmation of its own
+    MORE_ACCEPTS = (ACCEPT_NAMESPACE,)
 
     def __init__(self, machines=None, runner=None, which=None, clock=None, wall=None, service_runner=None,
                  outside: Outside | None = None):
@@ -398,9 +417,11 @@ class KubernetesPlugin(ContainerHost):
         out.update(self._facts(r, shown))
         out["tables"] = self._tables(r, shown)
         out["forms"] = self._forms(r, shown) if shown is not None and shown.answering and r.listing else []
-        services = self.service_status()  # 0.3.0: Liminal's services, the plans waiting, the service plugins, kept data
-        out["tables"] += (services.get("tables") or []) + [self._settings_table(r)]
-        out["forms"] += (services.get("forms") or []) + self._settings_forms(r)
+        # 0.3.0: Liminal's services, the plans waiting, the service plugins, kept data; 0.3.1: Yours to define (the
+        # base's table and Set… form, in place of its own Clusters for services)
+        services = self.service_status()
+        out["tables"] += services.get("tables") or []
+        out["forms"] += services.get("forms") or []
         out["actions"] = [{"hook": "refresh", "args": [], "title": "Read again",
                            "note": f"asks every context's cluster again now (what was read is kept {READ_S:g} s)"}]
         trouble = [f"{shown.key}'s {kind} could not be read: {why}" for kind, why in (r.listing.problems.items() if r.listing else ())]
@@ -872,14 +893,45 @@ class KubernetesPlugin(ContainerHost):
         if cluster is None:
             raise Refusal(f"{target.id}: {why}")
         kc = replace(k, service=self._service_command)
+        make = getattr(self._rt.local, "make_ns", "") == target.id
+        update = getattr(self._rt.local, "update", "") == target.id
         return KubeRuntime(kc.call, c.name, cluster, self.settings_of(target.id), wsl=k.distribution,
-                           where_data=target.where_data)
+                           where_data=target.where_data, make_namespace=make, digest_pull=update)
+
+    def apply_plan(self, plan) -> dict:
+        """The base's; and (0.3.1) an approved install whose plan asked accept_namespace hands its runtime the making
+        of the namespace you set, before its first change (no other plan makes one); an update's runtime answers its
+        pull with the pinned digest (liminal-libs 1.95.0's update takes no PULLED_BY_ENGINE)."""
+        try:
+            p = self._svc.plans.get(plan)
+        except Exception:  # noqa: BLE001 - the base says why
+            return ContainerHost.apply_plan(self, plan)
+        make = p.approved and p.action == "install" and any(a.name == ACCEPT_NAMESPACE for a in p.accepts)
+        self._rt.local.make_ns = p.target if make else ""
+        adds = (p.extra.get("options") or {}).get("adds") if isinstance(p.extra, dict) else None
+        self._rt.local.update = p.target if p.action == "update" and not adds else ""
+        try:
+            return ContainerHost.apply_plan(self, plan)
+        finally:
+            self._rt.local.make_ns = self._rt.local.update = ""
+
+    def more_accepts(self, act, sid, t, rt, spec, facts) -> list:
+        """0.3.1 (liminal-libs 1.95.0's MORE_ACCEPTS): an install on a namespace you set that is not there asks to make
+        it (accept_namespace); any other plan there is refused."""
+        if not isinstance(rt, KubeRuntime) or facts.get("namespace_there", True):
+            return []
+        if act != "install":
+            raise Refused(f"{t.id}: {rt.gone_words()}")
+        return [Accept(ACCEPT_NAMESPACE, "Make the namespace?",
+                       f"the namespace {rt.namespace} is not on {t.id}: this install makes it first (kubectl create "
+                       "namespace), for Liminal's services alone; Liminal never labels or deletes it", "Make it")]
 
     def service_reads_wanted(self) -> bool:
         """Whether its page reads its clusters' services now: once a service plugin asked, a grant was made, a plan or a
         work is held, or the shown context's deployments include one of Liminal's services; otherwise its page asks
         nothing more than before 0.3.0."""
-        if self._svc.plans.waiting() or self._svc.works.all() or self._svc.askers or self.grants() or self._settings():
+        if self._svc.plans.waiting() or self._svc.works.all() or self._svc.askers or self.grants() or \
+                self._any_settings():
             return True
         r = self._read()
         return r.listing is not None and any(service_of(p) for p in r.listing.of("pods"))
@@ -892,146 +944,147 @@ class KubernetesPlugin(ContainerHost):
                 "there can read it; it is handed to the container by environment alone")
 
     # -- what you set for each cluster (0.3.0; the user, 2026-11-25: "user has to define these things before creating
-    # instances"): the namespace, the storage class, each service's claim size, kept through the login ------------------
+    # instances"): since 0.3.1 liminal-libs 1.95.0's settings (TARGET_SETTINGS, set_target_setting, kept through the
+    # login as KUBERNETES_TARGET_SETTINGS); 0.3.0's KUBERNETES_CLUSTERS read until a cluster's are set again ---------------
     @property
     def KEEPS(self):  # noqa: N802 - read as a declared word
         return (*ContainerHost.KEEPS.fget(self),
-                (self._settings_var(), "each cluster's namespace, storage class and services' claim sizes"))
+                (OLD_SETTINGS, "0.3.0's namespaces, storage classes and claim sizes, read until a cluster's are set again"))
 
-    def _settings_var(self) -> str:
-        return f"{self.name.upper()}_CLUSTERS"
+    def _old_settings(self) -> dict:
+        try:
+            data = json.loads(Store(OLD_SETTINGS, lambda: self.login).text() or "{}")
+        except Exception:  # noqa: BLE001 - nothing kept, or not readable: nothing set
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): v for k, v in dict(data.get("contexts") or {}).items() if isinstance(v, dict)}
 
-    def _settings(self) -> dict:
+    def _new_targets(self) -> dict:
         try:
             data = json.loads(Store(self._settings_var(), lambda: self.login).text() or "{}")
         except Exception:  # noqa: BLE001 - nothing kept, or not readable: nothing set
             return {}
-        return {str(k): v for k, v in dict(data.get("contexts") or {}).items() if isinstance(v, dict)}
+        return {str(k): v for k, v in dict(data.get("targets") or {}).items() if isinstance(v, dict)} \
+            if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _from_old(s: dict) -> dict:
+        """0.3.0's settings of a cluster as liminal-libs 1.95.0 keeps them."""
+        out: dict = {}
+        for name in ("namespace", "storage_class"):
+            if isinstance(s.get(name), str) and s[name]:
+                out[name] = s[name]
+        sizes = {str(k): str(v) for k, v in dict(s.get("sizes") or {}).items() if isinstance(v, str) and v}
+        if sizes:
+            out["size"] = sizes
+        return out
+
+    def _any_settings(self) -> bool:
+        return bool(self._new_targets() or self._old_settings())
+
+    def setting_values(self, tid: str) -> dict:
+        """What you set for a cluster: the base's, or (until one of its settings is set again) what 0.3.0 kept."""
+        if str(tid) in self._new_targets():
+            return ContainerHost.setting_values(self, tid)
+        old = self._old_settings().get(str(tid))
+        return self._from_old(old) if old else {}
+
+    def _migrate(self, tid: str) -> str:
+        """0.3.0's settings of a cluster moved where liminal-libs 1.95.0 keeps them, once, before one is set again (so
+        that setting one keeps the others)."""
+        targets = self._new_targets()
+        old = self._old_settings().get(str(tid))
+        if str(tid) in targets or not old:
+            return ""
+        targets[str(tid)] = self._from_old(old)
+        return Store(self._settings_var(), lambda: self.login).put(json.dumps({"v": 1, "targets": targets},
+                                                                               sort_keys=True))
 
     def settings_of(self, key: str) -> Settings:
         """What you set for a context: nothing of it is guessed."""
-        s = self._settings().get(str(key)) or {}
-        sizes = {str(k): str(v) for k, v in dict(s.get("sizes") or {}).items()}
-        return Settings(str(s.get("namespace") or ""), str(s.get("storage_class") or ""), sizes)
-
-    def _put_settings(self, key: str, **changed) -> str:
-        allof = self._settings()
-        now = dict(allof.get(key) or {})
-        now.update(changed)
-        allof[key] = now
-        return Store(self._settings_var(), lambda: self.login).put(json.dumps({"v": 1, "contexts": allof},
-                                                                               sort_keys=True))
+        v = self.setting_values(key)
+        sizes = v.get("size") if isinstance(v.get("size"), dict) else {}
+        return Settings(str(v.get("namespace") or "") if isinstance(v.get("namespace"), str) else "",
+                        str(v.get("storage_class") or "") if isinstance(v.get("storage_class"), str) else "",
+                        {str(k): str(x) for k, x in sizes.items()})
 
     def _kube(self, c: Context, *args, timeout: float = 60):
         k = replace(c.kubectl, service=self._service_command)
-        code, out, err = k.call(f"--context={c.name}", CHANGE if args[:1] == ("create",) else READ, *args,
-                                timeout=timeout)
+        code, out, err = k.call(f"--context={c.name}", READ, *args, timeout=timeout)
         return code, str(out or ""), str(err or "")
 
-    def set_cluster(self, context, namespace, storage_class, create=False) -> dict:
-        """The namespace and the storage class Liminal's services use on a cluster of this machine, from the page alone
-        (kept through the login). A namespace that is not there is made only once accepted (`create`); one that holds
-        objects that are not Liminal's is refused (never shared: the stricter path); a storage class that is not there
-        is refused. Changed only while no service or claim of Liminal's is in the one set before."""
-        ns = str(namespace if namespace is not None else "").strip()
-        sc = str(storage_class if storage_class is not None else "").strip()
-        if not LABEL.match(ns):
-            raise Refusal(f"not a namespace's name: {ns[:64]!r}")
-        if not SUBDOMAIN.match(sc):
-            raise Refusal(f"not a storage class's name: {sc[:64]!r}")
-        c = self._target(context)
+    def _holds_services(self, t: Target) -> bool:
+        """Whether Liminal's services or their claims are in the namespace set for `t` now (none while its settings are
+        not all set: no plan could have made one)."""
+        if self.settings_of(t.id).missing():
+            return False
+        now = next((x for x in self.targets(fresh=True) if x.id == t.id), None)
+        rt = self.runtime_of(now) if now is not None and now.ready else None
+        return bool(rt is not None and (rt.hosted() or rt.volumes()))
+
+    def set_target_setting(self, target, setting, value, service="", confirm=False) -> dict:
+        """The base's (page-only, kept through the login), with 0.3.0's settings of that cluster moved first; a namespace
+        or a storage class is not cleared while Liminal's services or their data are there."""
+        self._need_page(C.SET_SETTING)
+        t = self.target(str(target or ""))
+        name = str(setting or "")
+        v = str(value if value is not None else "").strip()
+        if not v and name in ("namespace", "storage_class") and self.setting_value(t.id, name) and \
+                self._holds_services(t):
+            raise Refused(f"{self.settings_of(t.id).namespace} holds Liminal's services or their data on {t.id}: remove "
+                          "them and delete their data before it is cleared")
+        moved = self._migrate(t.id)
+        out = ContainerHost.set_target_setting(self, target, setting, value, service, confirm)
+        if moved:
+            out["lines"] = [moved, *(out.get("lines") or [])]
+        self.forget_targets()
+        return out
+
+    def check_target_setting(self, target, setting, value, sid, confirm) -> list:
+        """0.3.0's set_cluster and set_claim_size checks, for liminal-libs 1.95.0's set_target_setting: a cluster of this
+        machine alone; a namespace by its name, one that is not there kept only on your second confirmation (`confirm`:
+        the first install there makes it, on its own accept), one holding what is not Liminal's refused, another refused
+        while services or their claims of Liminal's are in the one set; a storage class the cluster has; a claim's size
+        in Mi, Gi or Ti."""
+        c = self._target(target.id)
         if not is_here(c.server):
-            raise Refusal(f"{c.key}'s server {c.server} is on another machine: a service's data stays on this machine")
-        was = self.settings_of(c.key)
-        if was.namespace and was.namespace != ns:
-            t = next((x for x in self.targets(fresh=True) if x.id == c.key), None)
-            rt = self.runtime_of(t) if t is not None and t.ready else None
-            if rt is not None and (rt.hosted() or rt.volumes()):
-                raise Refusal(f"{was.namespace} holds Liminal's services or their data on {c.key}: remove them and "
-                              "delete their data before naming another namespace")
-        code, _, err = self._kube(c, "get", "storageclass", sc, "-o", "json")
-        if code != 0:
-            raise Refusal(f"{c.key} has no storage class {sc}: {words(KubeError(err)) if err else 'not found'}")
-        code, _, err = self._kube(c, "get", "namespace", ns, "-o", "json")
-        lines = []
-        if code != 0:
-            if "notfound" not in err.lower().replace(" ", "") and "not found" not in err.lower():
-                raise Refusal(f"{c.key}'s namespaces cannot be read: {words(KubeError(err))}")
-            if not yes(create):
-                raise Refusal(f"{c.key} has no namespace {ns}: it is made for Liminal's services alone (kubectl create "
-                              "namespace), and never deleted by it", accept="create")
-            code, out, err = self._kube(c, "create", "namespace", ns)
+            raise Refused(f"{c.key}'s server {c.server} is on another machine: a service's data stays on this machine")
+        if setting.name == "namespace":
+            if not LABEL.match(value):
+                raise Refused(f"not a namespace's name: {value[:64]!r}")
+            was = self.setting_value(target.id, "namespace")
+            if was and was != value and self._holds_services(target):
+                raise Refused(f"{was} holds Liminal's services or their data on {c.key}: remove them and delete their "
+                              "data before naming another namespace")
+            code, out, err = self._kube(c, "get", "namespace", value, "-o", "json")
             if code != 0:
-                raise Refusal(f"{ns} could not be made: {words(KubeError(err))}")
-            lines.append(out.strip() or f"namespace/{ns} created")
-        else:
-            code, out, err = self._kube(c, "-n", ns, "get", ANOTHERS, "-o", "json")
+                if "notfound" not in err.lower().replace(" ", "") and "not found" not in err.lower():
+                    raise Refused(f"{c.key}'s namespaces cannot be read: {words(KubeError(err))}")
+                if confirm is not True:
+                    raise Refused(f"{c.key} has no namespace {value}: the first install there makes it, for Liminal's "
+                                  "services alone (kubectl create namespace), on that plan's own second confirmation; "
+                                  "Liminal never deletes it", accept="confirm")
+                return [f"{value} is not on {c.key} yet: the first install there makes it, on your accept"]
+            code, out, err = self._kube(c, "-n", value, "get", ANOTHERS, "-o", "json")
             if code != 0:
-                raise Refusal(f"what {ns} holds cannot be read: {words(KubeError(err))}")
+                raise Refused(f"what {value} holds cannot be read: {words(KubeError(err))}")
             others = others_in(list(json.loads(out or "{}").get("items") or []))
             if others:
-                raise Refusal(f"{ns} holds what is not Liminal's ({', '.join(others[:4])}"
+                raise Refused(f"{value} holds what is not Liminal's ({', '.join(others[:4])}"
                               + (f" and {len(others) - 4} more" if len(others) > 4 else "") + "): a service is never "
                               "put beside another's objects: name one of its own, or a new one")
-        lines.append(self._put_settings(c.key, namespace=ns, storage_class=sc))
-        self.forget_targets()
-        return {"said": f"Liminal's services on {c.key} go in the namespace {ns}, their claims of the storage class {sc}",
-                "ok": True, "lines": lines}
-
-    def set_claim_size(self, context, service, size) -> dict:
-        """The size each claim of a service asks for on a cluster ("20Gi"), from the page alone (kept through the login):
-        a claim is never made before it is set. A claim made already keeps the size it asked for."""
-        from liminal_libs.machines.containers import split_sid
-
-        sid = str(service or "").strip()
-        split_sid(sid)
-        n = str(size or "").strip()
-        if not SIZE.match(n):
-            raise Refusal(f"a claim's size is a whole number of Mi, Gi or Ti (20Gi), not {n[:20]!r}")
-        c = self._target(context)
-        sizes = dict(self.settings_of(c.key).sizes)
-        sizes[sid] = n
-        where = self._put_settings(c.key, sizes=sizes)
-        return {"said": f"each claim of {sid} on {c.key} asks for {n} from now on", "ok": True, "lines": [where]}
-
-    def _settings_table(self, r: Reading) -> dict:
-        rows = []
-        for c in r.contexts:
-            if not is_here(c.server):
-                continue
-            s = self.settings_of(c.key)
-            rows.append([c.key, s.namespace or "not set", s.storage_class or "not set",
-                         ", ".join(f"{k}: {v}" for k, v in sorted(s.sizes.items())) or "none set",
-                         {"form": "cluster", "title": "Set…", "values": {"context": c.key, "namespace": s.namespace,
-                                                                         "storage_class": s.storage_class}},
-                         {"form": "claim_size", "title": "Claim size…", "values": {"context": c.key}}])
-        return {"title": "Clusters for services", "rows": rows, "empty": "No cluster of this machine is known.",
-                "note": ("Yours to set before any service is planned on a cluster: its namespace (one of Liminal's alone; "
-                         "made only on your second confirmation), its storage class, and each service's claim size."),
-                "columns": [{"title": "Context"}, {"title": "Namespace"}, {"title": "Storage class"},
-                            {"title": "Claim sizes"}, {"title": "Set"}, {"title": "Size"}]}
-
-    def _settings_forms(self, r: Reading) -> list[dict]:
-        keys = [c.key for c in r.contexts if is_here(c.server)]
-        if not keys:
             return []
-        pick = {"name": "context", "label": "Context", "type": "choice", "value": keys[0],
-                "choices": [{"value": k, "title": k} for k in keys]}
-        return [
-            {"id": "cluster", "hook": "set_cluster", "title": "Set a cluster's namespace and storage class",
-             "fields": [pick, {"name": "namespace", "label": "Namespace", "type": "text", "required": True},
-                        {"name": "storage_class", "label": "Storage class", "type": "text", "required": True},
-                        {"name": "create", "type": "accept", "title": "Make the namespace?", "yes": "Make it",
-                         "words": "{namespace} is not there: it is made for Liminal's services alone."}],
-             "confirm": {"title": "Use {namespace} on {context}?",
-                         "words": ("Liminal's services on {context} go in {namespace}, their claims of {storage_class}. A "
-                                   "namespace holding anything that is not Liminal's is refused."), "yes": "Use it"}},
-            {"id": "claim_size", "hook": "set_claim_size", "title": "Set a service's claim size",
-             "fields": [pick, {"name": "service", "label": "Service", "type": "text", "required": True,
-                               "placeholder": "jenkins/ci"},
-                        {"name": "size", "label": "Size", "type": "text", "required": True, "placeholder": "20Gi"}],
-             "confirm": {"title": "Claims of {service} on {context}: {size}?",
-                         "words": "Each claim it makes from now on asks for {size}.", "yes": "Set it"}}]
+        if setting.name == "storage_class":
+            if not SUBDOMAIN.match(value):
+                raise Refused(f"not a storage class's name: {value[:64]!r}")
+            code, _, err = self._kube(c, "get", "storageclass", value, "-o", "json")
+            if code != 0:
+                raise Refused(f"{c.key} has no storage class {value}: {words(KubeError(err)) if err else 'not found'}")
+            return []
+        if setting.name == "size" and not SIZE.match(value):
+            raise Refused(f"a claim's size is a whole number of Mi, Gi or Ti (20Gi), not {value[:20]!r}")
+        return []
 
     def _port_holders(self, port: int) -> list[str]:
         """Who listens on `port` of this machine, from its socket table (nothing is sent anywhere): each program in

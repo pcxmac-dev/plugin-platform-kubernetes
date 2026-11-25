@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.1 (2026-11-25)
+
+On liminal-libs 1.95.0's hooks (SERVICE-INTERFACE.md §9.2); needs liminal-libs>=1.95.0.
+- **What you define first, as the library's settings**: `TARGET_SETTINGS` (Namespace, Storage class, and a Claim size
+  per service), `SETTING_HOOKS` spread into its hooks and its page-only hooks; `set_cluster` and `set_claim_size` are
+  gone, onto `set_target_setting` with `check_target_setting` doing their checks: a cluster of this machine alone; a
+  namespace that is not there kept only on your second confirmation (`confirm`); one holding what is not Liminal's
+  refused; another refused while Liminal's services or their claims are in the one set; a storage class the cluster has;
+  a size in Mi, Gi or Ti. A namespace or a storage class is not cleared while services or their data are there. The
+  base's gate, hosting's `unset`, its Yours to define table and Set… form say the same (its own Clusters for services
+  table and forms are gone). Still no default: Liminal picks none of them.
+- **What 0.3.0 kept stays readable**: `KUBERNETES_CLUSTERS` is read for a cluster until one of its settings is set
+  again, then moved into `KUBERNETES_TARGET_SETTINGS` whole (so setting one keeps the others).
+- **The namespace is made by a plan alone**: an install on a namespace you set that is not there asks
+  `accept_namespace` (`MORE_ACCEPTS`, `more_accepts`), and its work makes it (`kubectl create namespace`) before its
+  first change; any other plan there is refused. Setting it makes nothing.
+- **Its network in the library's words**: `network_want` answers the pods' range as found (the first IPv4 one its nodes
+  say), `assigns="kubernetes"`, shared, no route: the firewall reserves it as it is and hands out no address. Since the
+  base never drops a shared network, the service's own NetworkPolicy goes with its last part's Remove.
+- **Pulled by its engine**: `pull` answers `containers.PULLED_BY_ENGINE` (the kubelet pulls by digest as the pod
+  starts), said as such on the work. An update's work alone still answers the pinned digest, as 0.3.0 did: liminal-libs
+  1.95.0's update checks the digest itself and takes no `PULLED_BY_ENGINE` (install's and an added part's do).
+- **A seed asks the image's shell** (`ImagePin.has_shell`, its `tar` where `shell` is not said).
+- A volume's `least` is checked against the claim size you set (the base's).
+- Unchanged, as the user decided: bare Pods with `restartPolicy: Never`, never restarted after a crash; the ConfigMap
+  that keeps a stopped part (SERVICE-INTERFACE K11); an engine that is off is never started.
+
 ## 0.3.0 (2026-11-25)
 
 Kubernetes hosts Liminal's services: liminal-libs 1.93.0's one "run a service" interface (`ContainerHost`), through a

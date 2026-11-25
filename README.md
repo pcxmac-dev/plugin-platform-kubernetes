@@ -49,8 +49,9 @@ It is a container plugin: liminal-libs 1.93.0's `ContainerHost`, the one "run a 
 context whose server is a loopback address or `kubernetes.docker.internal`, or a kubectl inside a running Liminal
 distribution (k3s).
 
-**What you define first**, on its page's Clusters for services, for each cluster: the namespace (one of Liminal's alone:
-a namespace holding anything else is refused; one that is not there is made only on your second confirmation), the
+**What you define first**, on its page's Yours to define (liminal-libs 1.95.0's settings, since 0.3.1), for each
+cluster: the namespace (one of Liminal's alone: a namespace holding anything else is refused; one that is not there is
+kept on your second confirmation and made by the first install there, on that plan's own `accept_namespace`), the
 storage class, and each service's claim size. Until then every plan there is refused, saying which is missing. You also
 let a service plugin use a context once (Service plugins, Let it…); each change it asks for is a plan in Kubernetes' own
 words that you approve on the page (Waiting for your answer), beside the firewall plugin's plan for its network.
@@ -121,8 +122,10 @@ named `namespace/name`; a context by its name (`kubectl:name` when two kubectls 
 accepts names it (`accept`), and the page asks a second confirmation before sending it.
 
 Since 0.3.0, beside the base's service hooks (`hosting`, `service_plan`, `approve_plan`, `apply_plan` and the rest):
-`set_cluster(context, namespace, storage_class, create)` (`create` accepts making a namespace that is not there) and
-`set_claim_size(context, service, size)` (`20Gi`), both its page's alone.
+`set_cluster(context, namespace, storage_class, create)` and `set_claim_size(context, service, size)`; since 0.3.1 the
+library's `set_target_setting(target, setting, value, service, confirm)` in their place (`namespace`, `storage_class`,
+and `size` per service, `20Gi`), its page's alone; what 0.3.0 kept (`KUBERNETES_CLUSTERS`) is read until a cluster's
+settings are set again, then moved.
 
 ## From the command line
 
