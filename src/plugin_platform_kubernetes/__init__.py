@@ -54,7 +54,7 @@ from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, context
                       moment, node_view, pod_view, service_run, service_view, span, version_of, words)
 from .services import ANOTHERS, SIZE, Cluster, KubeRuntime, Settings, is_here, others_in
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
 PROBE = "--request-timeout=5s"  # a cluster that does not answer in this long is said not to answer
 READ = "--request-timeout=15s"
@@ -230,7 +230,7 @@ class KubernetesPlugin(ContainerHost):
                 per_service=True, example="20Gi"))
 
     def __init__(self, machines=None, runner=None, which=None, clock=None, wall=None, service_runner=None,
-                 outside: Outside | None = None):
+                 outside: Outside | None = None, system: str | None = None):
         self._given = machines  # the machine plugins whose WSL distributions are looked in (a test's); else the platform's
         self._runner = runner  # this machine's kubectl: (args, timeout) -> (code, out, err); kubectl.run (windowless) unless given
         self._which = which  # (name) -> its path: shutil.which unless given
@@ -239,6 +239,9 @@ class KubernetesPlugin(ContainerHost):
         # (argv, timeout, stdin=, binary=, out=) -> (code, out, err): a service's kubectl commands (0.3.0),
         # kubectl.service_run unless given; a test that gives only `runner` has those it cannot take refused, never run
         self._service_runner = service_runner
+        # 0.3.3: the system this machine runs, as sys.platform says it ("win32", "linux"), unless given (a test's: its
+        # world is one system whatever runs the test); with WSL_DISTRO_NAME it names a target's stack and its firewall
+        self._system = system
         self._rt = _Runtime()
         ContainerHost.__init__(self, outside or Outside(clock=self._clock, wall=self._wall, holders=self._port_holders))
 
@@ -838,7 +841,7 @@ class KubernetesPlugin(ContainerHost):
         distribution is not even looked for; its clusters' nodes are read only once its services are wanted."""
         r = self._read()
         out = []
-        linux = sys.platform.startswith("linux")
+        linux = (self._system or sys.platform).startswith("linux")
         wanted = self.service_reads_wanted()
         self._rt.full = wanted
         for c in r.contexts:
@@ -853,7 +856,7 @@ class KubernetesPlugin(ContainerHost):
                 state, why = "not here", (f"{c.key}'s server {c.server or '?'} is on another machine: a service's data "
                                           "stays on this machine (decision 13)")
             in_wsl = bool(k.distribution) or (linux and bool(os.environ.get("WSL_DISTRO_NAME")))
-            stack = "wsl" if in_wsl else "linux" if linux else "windows"
+            stack = C.stack_of(linux, in_wsl)
             dist = k.distribution
             if cluster is not None and cluster.k3s:
                 where = "in k3s' local-path folders on its node" + (

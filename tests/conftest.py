@@ -20,3 +20,4 @@ def nothing_runs(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", refused)
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
     monkeypatch.delenv("KUBECONFIG", raising=False)
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)  # inside WSL it would name every local target's stack "wsl"

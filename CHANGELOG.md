@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3 (2026-11-25)
+
+Its tests pass on Linux (CI's ubuntu runners failed two). Nothing the plugin does changed.
+- The tests' world is Windows whatever runs them: `KubernetesPlugin(system=...)` gives the system `sys.platform` says
+  unless given, and the tests' world gives "win32" (it stood on the test runner's own: on Linux its kind cluster's
+  stack came out "linux", which its stand-in Windows firewall does not route). `WSL_DISTRO_NAME` is out of every test.
+- New tests of this machine's kubectl on a Linux machine of its own (stack and firewall "linux") and inside a WSL
+  distribution (stack "wsl", the Windows firewall's), run on every system; the stack is said by
+  `containers.stack_of`, as the other container plugins say it.
+
 ## 0.3.2 (2026-11-25)
 
 On liminal-libs 1.97.0, whose update takes an engine's pull as an install's does (P1). Needs liminal-libs>=1.97.0.

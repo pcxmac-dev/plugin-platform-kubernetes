@@ -72,9 +72,12 @@ def newer(s=None):
 
 
 class World:
-    """k3s inside Liminal-Ubuntu (its kubectl there, context default), or this machine's kubectl (`local`)."""
+    """k3s inside Liminal-Ubuntu (its kubectl there, context default), or this machine's kubectl (`local`). The
+    machine is Windows whatever system runs the tests (0.3.3), unless `system` says another (sys.platform's word) and
+    `firewall` the stack its firewall owns."""
 
-    def __init__(self, tmp_path, state="Running", holds=True, nodes=None, local=None, health=True):
+    def __init__(self, tmp_path, state="Running", holds=True, nodes=None, local=None, health=True, system="win32",
+                 firewall="windows"):
         self.fake = FakeKube(nodes)
         self.inside = Kubectl(config="config-k3s.json", default=FakeCluster(server="127.0.0.1:6443"))
         self.wsl_cmd = FakeWsl(state=state, kubectl=self.inside)
@@ -87,9 +90,9 @@ class World:
                                holders=lambda port: [], folder=tmp_path)
         self.k8s = KubernetesPlugin(machines=[] if local else [ubuntu], runner=local,
                                     which=(lambda n: "C:/bin/kubectl.exe") if local else (lambda n: None),
-                                    service_runner=self.fake, outside=out)
+                                    service_runner=self.fake, outside=out, system=system)
         self.app = Frame(self.login)
-        self.firewall = StandInNetworkHost()
+        self.firewall = StandInNetworkHost(own=firewall)
         self.holder = StandInWsl()
         object.__setattr__(self.holder, "name", "wsl-ubuntu")  # the WSL plugin that offers the cluster holds it
         self.jenkins = ServiceOwner("jenkins", host="kubernetes")
@@ -362,6 +365,26 @@ def test_without_a_balancer_a_port_is_a_node_port_said_as_differs(tmp_path):
     row = w.jenkins.call("hosted", "jenkins/ci")
     assert row["ports"][0]["here"] == "http://172.18.0.2:30001" and row["ports"][0]["path"] == "node-port"
     assert all(c["argv"][:2] == ["C:/bin/kubectl.exe", "--context=kind-liminal"] for c in w.fake.calls)
+
+
+def test_on_a_linux_machine_its_own_kubectl_names_the_linux_stack_and_inside_wsl_the_wsl_one(tmp_path, monkeypatch):
+    """0.3.3: the system is the plugin's to be told (a test's), so both are tested on every system the tests run on."""
+    def kind(folder, firewall):
+        local = Kubectl(**{"kind-liminal": FakeCluster(), "docker-desktop": FakeCluster(answering=False)})
+        w = World(tmp_path / folder, nodes=[kind_node()], local=local, system="linux", firewall=firewall)
+        w.grant()
+        t = w.jenkins.call("hosting", "jenkins", {"linux": spec()})["targets"]
+        return w, next(x for x in t if x["id"] == "kind-liminal")
+
+    w, t = kind("linux", "linux")
+    assert (t["stack"], t["firewall"], t["wsl"], t["wsl_plugin"], t["path"]) == ("linux", "linux", "", "", "node-port")
+    plan, end = w.carry("install", spec(), target="kind-liminal")
+    assert end["ok"], end
+    with pytest.raises(Refusal, match="no firewall plugin routes and names linux segments now"):
+        kind("windows-firewall", "windows")[0].carry("install", spec(), target="kind-liminal")  # CI's failure, said
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")  # the platform itself inside a WSL distribution
+    w, t = kind("wsl", "windows")
+    assert (t["stack"], t["firewall"], t["wsl"]) == ("wsl", "windows", "")
 
 
 def test_a_cluster_on_another_machine_never_hosts_a_service(tmp_path):
