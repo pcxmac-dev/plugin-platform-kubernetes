@@ -70,14 +70,23 @@ def _dropped(env: dict) -> dict:
     return {k: v for k, v in env.items() if not k.upper().startswith("LIMINAL_") and k not in declared}
 
 
-def service_run(args, timeout: float, stdin: bytes | None = None, binary: bool = False, out: str | None = None):
+def service_run(args, timeout: float, stdin: bytes | None = None, binary: bool = False, out: str | None = None,
+                source: str | None = None):
     """A service's kubectl command (0.3.0, the service runtime's runner), windowless: `stdin` given to it (a manifest's
     JSON, a Secret's value travelling there alone), its output as bytes (`binary`) or written to the file `out` (a
-    backup), never this process's standard input. Liminal's own variables and every plugin's declared pairs are left out
-    of its environment. (exit code, output, errors)."""
+    backup), never this process's standard input. `source` (0.3.4): a file whose bytes are its standard input, opened
+    here and read by the command itself (a backup put back: none of it is held in this process, whatever its size).
+    Liminal's own variables and every plugin's declared pairs are left out of its environment. (exit code, output,
+    errors)."""
     args = [str(a) for a in args]
     environment = _dropped({**os.environ, **UTF8_WSL})
-    feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
+    if source is not None and stdin is not None:
+        raise KubeError("a command takes its standard input from bytes or from a file, not both")
+    try:
+        feeding = open(source, "rb") if source is not None else None
+    except OSError as e:
+        raise KubeError(f"{os.path.basename(str(source))} could not be read: {e}") from None
+    feed = {"stdin": feeding} if feeding is not None else {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     try:
         if out:
             with open(out, "wb") as sink:
@@ -89,6 +98,9 @@ def service_run(args, timeout: float, stdin: bytes | None = None, binary: bool =
         raise KubeError(f"{program(args[0])} {' '.join(args[1:4])} took more than {timeout:g} s") from None
     except OSError as e:
         raise KubeError(f"{program(args[0]) if args else 'kubectl'} could not run: {e}") from None
+    finally:
+        if feeding is not None:
+            feeding.close()
     return done.returncode, (done.stdout or b"") if binary else text(done.stdout), text(done.stderr)
 
 
@@ -106,7 +118,8 @@ class Kubectl:
     client: str = ""
     runner: object = None
     # (argv, timeout, stdin=, binary=, out=) -> (code, out, err): a service's commands (0.3.0), which take standard input
-    # (the manifests' JSON), bytes and a file; set by the plugin (service_run, or a test's stand-in)
+    # (the manifests' JSON), bytes and a file; set by the plugin (service_run, or a test's stand-in). 0.3.4: and
+    # `source=`, a file read as its standard input, named only when a command has one
     service: object = None
 
     def argv(self, *args: str) -> list[str]:
@@ -116,12 +129,14 @@ class Kubectl:
         return [*head, *[str(a) for a in args]]
 
     def call(self, *args: str, timeout: float = READ_TIMEOUT_S, stdin: bytes | None = None, binary: bool = False,
-             out: str | None = None) -> tuple:
+             out: str | None = None, source: str | None = None) -> tuple:
         """A service's kubectl command with standard input (0.3.0): (exit code, output, errors), never raising on a
-        refusal of kubectl's own; KubeError when no service runner was given."""
+        refusal of kubectl's own; KubeError when no service runner was given. `source` (0.3.4): a file read as its
+        standard input by the command itself."""
         if self.service is None:
             raise KubeError("this kubectl takes no service command: no service runner was given")
-        return self.service(self.argv(*args), timeout, stdin=stdin, binary=binary, out=out)
+        fed = {"source": source} if source is not None else {}
+        return self.service(self.argv(*args), timeout, stdin=stdin, binary=binary, out=out, **fed)
 
     def run(self, *args: str, timeout: float = READ_TIMEOUT_S) -> str:
         """kubectl's output; KubeError in its own words when it refuses or fails."""

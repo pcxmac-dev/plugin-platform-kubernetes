@@ -3,9 +3,13 @@ Objects are kept as kubectl's JSON gives them; `apply --server-side` takes a Lis
 replaced by its manifest), and refuses an object in a namespace that is not there, as a cluster does; a service's Pod
 runs at once (running and ready), or ends with exit code 1 for a Pod named in `crash`, and is never restarted
 (restartPolicy Never); a claim is bound at once to a volume of its own (Delete, as a default storage class makes it),
-its files kept as {path: bytes}; a seed pod runs its script's lines, a copy pod answers `exec tar`,
-`exec sh -c '... tar -xf -'` and `exec cat`. Every command is kept with its standard input (`calls`). Nothing runs: no
-process, no network."""
+its files kept as {path: bytes}; a seed pod runs its script's lines, a copy pod answers `exec tar`, `exec cat` and
+the plugin's restore script (0.3.4: `exec -i ... sh -c RESTORE sh LAST`, the tar read from the file named as its
+standard input, never handed over as bytes), as that script was seen to run with a real sh, tar and find: the backup
+unpacked beside what the claim holds; cut on its way (`cut`: only that many bytes arrive) or without room for both
+(`room`), the claim is as it was; whole, it replaces what the claim held. `cut_backup`: a backup's stream ends after
+that many bytes, kubectl ending well all the same. Every command is kept with its standard input, the file named as
+its standard input and its process's timeout (`calls`). Nothing runs: no process, no network."""
 from __future__ import annotations
 
 import copy
@@ -15,6 +19,9 @@ import re
 import shlex
 import tarfile
 
+from plugin_platform_kubernetes.services import RESTORE
+
+LEFT = ": the volume was left as it was"  # how the restore script ends every refusal made before its swap
 KINDS = {"pods": "Pod", "pod": "Pod", "persistentvolumeclaims": "PersistentVolumeClaim",
          "persistentvolumeclaim": "PersistentVolumeClaim", "pvc": "PersistentVolumeClaim",
          "persistentvolume": "PersistentVolume", "networkpolicies": "NetworkPolicy", "networkpolicy": "NetworkPolicy",
@@ -84,6 +91,10 @@ class FakeKube:
         for c in classes:
             self.objects[("StorageClass", None, c)] = {"kind": "StorageClass", "metadata": {"name": c}}
         self.files: dict[str, dict[str, bytes]] = {}  # a claim's files
+        self.cut: int | None = None  # a restore's stream ends after this many bytes (the connection lost on its way)
+        self.room: int | None = None  # the bytes a claim holds at most (None: any)
+        self.cut_backup: int | None = None  # a backup's stream ends after this many bytes, kubectl ending well
+        self._source: str | None = None
         self.crash: set[str] = set()
         self.fail: dict[str, str] = {}  # a verb -> kubectl's error, once
         self.calls: list[dict] = []
@@ -91,7 +102,8 @@ class FakeKube:
         self.ips = 10
 
     # -- the runner -------------------------------------------------------------------------------------------------
-    def __call__(self, argv, timeout, stdin=None, binary=False, out=None):
+    def __call__(self, argv, timeout, stdin=None, binary=False, out=None, source=None):
+        self._source = source
         at = next(i for i, a in enumerate(argv) if str(a).startswith("--context="))
         args = [a for a in argv[at + 1:] if not str(a).startswith("--request-timeout=")]
         ns = None
@@ -99,7 +111,8 @@ class FakeKube:
             j = args.index("-n")
             ns, args = args[j + 1], args[:j] + args[j + 2:]
         verb = args[0]
-        self.calls.append({"argv": list(argv), "args": args, "ns": ns, "stdin": stdin, "verb": verb, "out": out})
+        self.calls.append({"argv": list(argv), "args": args, "ns": ns, "stdin": stdin, "verb": verb, "out": out,
+                           "source": source, "timeout": timeout})
         if verb in self.fail:
             return 1, "", self.fail.pop(verb)
         code, got, err = getattr(self, "_" + verb)(args, ns, stdin)
@@ -311,9 +324,27 @@ class FakeKube:
             return 0, self.files[claim][rel], ""
         claim = self._mounts(spec)[0][0]
         if command[:3] == ["tar", "-C", "/v"]:
-            return 0, tar_of(self.files[claim]), ""
-        if command[:2] == ["sh", "-c"] and command[2] == "find /v -mindepth 1 -delete && tar -C /v -xf -":
-            self.files[claim] = untar(stdin)
+            raw = tar_of(self.files[claim])
+            return 0, raw if self.cut_backup is None else raw[:self.cut_backup], ""
+        if command[:2] == ["sh", "-c"] and command[2] == RESTORE:
+            assert stdin is None and self._source, "a backup is read from its file by kubectl itself, never handed over"
+            with open(self._source, "rb") as f:
+                raw = f.read() if self.cut is None else f.read(self.cut)
+            held = self.files[claim]
+            beside = ("the backup could not be unpacked beside what the volume holds (it was cut on its way, or there is no "
+                      "room for both)" + LEFT)
+            try:
+                staged = untar(raw)
+            except tarfile.TarError:
+                return 1, "", "tar: Unexpected EOF in archive\n" + beside
+            if self.room is not None and sum(map(len, held.values())) + sum(map(len, staged.values())) > self.room:
+                return 1, "", "tar: ./config.xml: Cannot write: No space left on device\n" + beside
+            last = command[4]
+            if last and last.removeprefix("./") not in staged:
+                return 1, "", "the backup did not arrive whole (its last entry is missing)" + LEFT
+            # then, as the script: what the backup took along of an earlier restore's leftovers is not put back
+            self.files[claim] = {k: v for k, v in staged.items()
+                                 if not k.startswith((".liminal-restore/", ".liminal-old."))}
             return 0, "", ""
         raise AssertionError(f"exec {command}")
 

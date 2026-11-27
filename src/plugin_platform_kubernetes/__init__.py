@@ -54,7 +54,7 @@ from .kubectl import (LABEL, SUBDOMAIN, KubeError, Kubectl, absent, age, context
                       moment, node_view, pod_view, service_run, service_view, span, version_of, words)
 from .services import ANOTHERS, SIZE, Cluster, KubeRuntime, Settings, is_here, others_in
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 READ_S = 30.0  # what was read is kept this long: the platform's page asks every few seconds; a change reads again at once
 PROBE = "--request-timeout=5s"  # a cluster that does not answer in this long is said not to answer
 READ = "--request-timeout=15s"
@@ -213,10 +213,13 @@ class KubernetesPlugin(ContainerHost):
     # 0.3.1: set_cluster and set_claim_size moved onto liminal-libs 1.95.0's set_target_setting (SETTING_HOOKS)
     HOOKS = (*ContainerHost.HOOKS, *ContainerHost.SETTING_HOOKS, "choose_context", "choose_namespace", "refresh", "scale",
              "restart", "delete_pod", "logs")
-    READ_HOOKS = ("refresh", "logs")  # its own reads, declared (0.3.0) beside the base's
+    READ_HOOKS = ("refresh",)  # its own read, declared (0.3.0) beside the base's
     # its own changes, from its page alone (0.3.0; the networking design's §8.1, N1 a): no other plugin asks them
+    # 0.3.4 (the review of 2026-11-26, F2): a pod's log with them, a read no longer. A log holds whatever its software
+    # prints (Jenkins prints its unlock password into it) and is read with your kubeconfig's rights, of any pod in any
+    # namespace of any context: as a read, any program on this machine had it through the platform
     PAGE_ONLY_HOOKS = ("choose_context", "choose_namespace", "scale", "restart", "delete_pod",
-                       *ContainerHost.SETTING_HOOKS)
+                       *ContainerHost.SETTING_HOOKS, "logs")
     # 0.3.1: what you define for each cluster before any instance (the user, 2026-11-25: "user has to define these
     # things before creating instances"): liminal-libs 1.95.0's settings, none picked for you
     TARGET_SETTINGS = (
@@ -763,7 +766,8 @@ class KubernetesPlugin(ContainerHost):
 
     def logs(self, context, pod, container=None, lines=None, previous=None) -> dict:
         """A pod's last `lines` lines (LOG_LINES unless given, at most MAX_LOG_LINES), of `container` (its first unless
-        named), of the run before when `previous` (a container that restarted). Nothing is changed."""
+        named), of the run before when `previous` (a container that restarted). Nothing is changed. From the page
+        alone (0.3.4, PAGE_ONLY_HOOKS): a log holds whatever its software prints, read with your kubeconfig's rights."""
         ns, name = self._ref(pod, "pod")
         ctr = str(container if container is not None else "").strip()
         if ctr and not LABEL.match(ctr):
@@ -787,14 +791,15 @@ class KubernetesPlugin(ContainerHost):
                 "lines": got, "ok": True}
 
     # -- the one "run a service" interface (0.3.0, liminal-libs 1.93.0's ContainerHost) ---------------------------------
-    def _service_command(self, argv, timeout, stdin=None, binary=False, out=None):
+    def _service_command(self, argv, timeout, stdin=None, binary=False, out=None, source=None):
+        fed = {"source": source} if source is not None else {}  # 0.3.4: a file read as its standard input (a restore)
         if self._service_runner is not None:
-            return self._service_runner(argv, timeout, stdin=stdin, binary=binary, out=out)
+            return self._service_runner(argv, timeout, stdin=stdin, binary=binary, out=out, **fed)
         if self._runner is not None:  # a test's plain stand-in: what it cannot take is refused, never run for real
-            if stdin is not None or binary or out or (argv and argv[0] == "wsl"):
+            if stdin is not None or binary or out or source is not None or (argv and argv[0] == "wsl"):
                 raise Refusal("this stand-in runner takes no standard input, bytes, file or wsl: give a service runner")
             return self._runner(argv, timeout)
-        return service_run(argv, timeout, stdin=stdin, binary=binary, out=out)
+        return service_run(argv, timeout, stdin=stdin, binary=binary, out=out, **fed)
 
     def _cluster(self, c: Context) -> tuple[Cluster | None, str]:
         """A context's cluster as its nodes say (kept READ_S): its balancer, where a port is reached, its nodes'

@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.3.4 (2026-11-27)
+
+Three findings of the review of 2026-11-26 (item 14), each P2. No new requirement.
+
+- **A pod's log is read from the page alone** (F2): `logs` moves from `READ_HOOKS` to `PAGE_ONLY_HOOKS`. A log holds
+  whatever its software prints (Jenkins prints its unlock password into it) and is read with your kubeconfig's rights,
+  of any pod in any namespace of any context; as a read, any plugin, and any program on this machine through the
+  platform, had it. Another plugin's ask and an ask that names no one are refused (403) before kubectl is asked
+  anything; liminal-platform asks its login whether you are at the page (401 otherwise). `refresh` stays a read.
+- **A restore no longer holds the backup, and no longer empties the claim first** (F5). It read the whole tar into
+  the platform (`read_bytes`), which the pipe to kubectl held a second time, and its pod ran `find /v -mindepth 1
+  -delete && tar -xf -`: a stream cut on its way, or a platform out of memory on a large claim, left the claim empty.
+  Now the tar is checked whole on this machine before the cluster is asked anything (`whole_tar`: its headers alone
+  are read, one kept at a time); kubectl reads it from its file itself (`source`, through `service_run`,
+  `Kubectl.call` and the runtime's `run`); and the pod's script (`RESTORE`) unpacks it beside what the claim holds,
+  refuses it unless tar ended well and the backup's last entry is there (a stream cut between two entries ends well
+  too), drops from it what it took along of an earlier restore's leftovers (after that look: its last entry may be one
+  of them), and only then sets the old aside by renames, moves the new up and deletes the old last. Every refusal
+  before the swap says "the volume was left as it was", tar's own reason before it. It needs room for both.
+- **A backup's and a restore's stream has its own timeouts** (F6): `kubectl exec` carried a read's
+  `--request-timeout=15s` (a restore a change's 60 s) beside a process timeout of an hour. Both now carry
+  `--request-timeout=0` (`STREAM`), the process's hour alone bounding them, and their throwaway pod lives longer than
+  the step (`COPY_S`). Whether kubectl lays its request timeout on an exec stream was not tried on a cluster: with 0
+  the question is gone.
+- **A backup is kept only whole** (F6): a stream that ended early while kubectl ended well left a cut tar, kept as the
+  backup. `backup` now checks it (`whole_tar`: every entry's bytes there, the archive's end after the last); one that
+  is not whole is deleted and the update stops, in words, before anything of the service is touched.
+
+Not this plugin's to change, said to the library: `hosted_logs` is still declared a read in `ContainerHost`; a
+failed backup leaves its dated folder, which a later rollback takes for the latest; a rollback names the previous part
+back before it puts the data back, so one whose restore fails cannot be asked again.
+
+Tests: a log refused to another plugin and to no one with nothing asked of kubectl, read for the page; no hook left
+undeclared; a backup's and a restore's commands (no request timeout but 0, the process's hour, the file named and no
+bytes handed over, the copy pod's life); a backup cut inside an entry, between two and after a header: none kept, the
+service as it was; a backup not whole on this machine never put back, the cluster not asked; a restore cut inside an
+entry, cut between two, and without room: the claim as it was; a backup that took an earlier restore's leftovers
+along, its last entry one of them: put back without them; the script's text and its order; a tar found whole from its
+headers alone (what is read is counted, nothing of it kept), each way of being cut refused; the service runner handing
+a file to the command and closing it. Each part taken out once fails one of them (24 of 24). The script itself was run
+by hand with sh and with dash, GNU tar and find, over scratch folders (no test starts a process): a whole backup, each
+cut, what a cut restore left behind, in the claim and in a backup (its last entry too). Not tried: busybox's tar and
+find, a cluster.
+
 ## 0.3.3 (2026-11-25)
 
 Its tests pass on Linux (CI's ubuntu runners failed two). Nothing the plugin does changed.

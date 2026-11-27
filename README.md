@@ -26,7 +26,10 @@ arrows: the library's icons.js has no helm yet), driving kubectl itself (`kubect
 - **The changes**, each through a form the page confirms first: a deployment scaled (0 to 100 replicas from here, and
   only if it still wants as many as when it was read: `--current-replicas`), a deployment's rollout restarted, a pod
   deleted (its grace period kept; one no controller makes again only once accepted again), a pod's last lines read (a
-  container of it, this run or the run before).
+  container of it, this run or the run before). Since 0.3.4 a log is read from the page alone (`logs` in
+  `PAGE_ONLY_HOOKS`): it holds whatever its software prints (Jenkins prints its unlock password into it) and is read
+  with your kubeconfig's rights, of any pod in any namespace. Another plugin's ask and an ask that names no one are
+  refused before kubectl is asked anything; liminal-platform asks its login whether you are at the page.
 
 It is valid when kubectl is found and one of its contexts' clusters answers. With no kubectl: "no kubectl: a local
 cluster can be made with k3s or kind inside Liminal-Ubuntu, or with Docker Desktop's Kubernetes (which brings
@@ -63,6 +66,17 @@ Secret for its secrets and a NetworkPolicy for its ports; per volume a claim kep
 NetworkPolicy keeping other pods out. An update keeps the previous part for a rollback and backs the claims up first
 through the image's own tar. Remove keeps the claims; only Delete its data… (asked twice) deletes them and their files.
 Its "page" services are stopped when the platform stops and when you turn the plugin off.
+
+A backup and a restore are streams (0.3.4): `kubectl exec` with `--request-timeout=0` (a read's 15 s or a change's 60 s
+is not laid on a stream that runs as long as the claim is large) and an hour for its process; the tar is written to its
+file, and read back from it, by kubectl itself, never held by the platform. A backup is kept only once it is whole
+(every entry's bytes there, and the archive's end after the last: read from its headers alone); one that is not is
+deleted and the update stops before anything of the service is touched. A restore first checks the tar whole on this
+machine, then unpacks it inside the claim beside what the claim holds (`.liminal-restore`), checks that it arrived
+whole (tar ended well and the backup's last entry is there), and only then sets the old aside by renames, moves the
+new up and deletes the old last. A stream cut on its way, or a claim without room for both, leaves the claim as it
+was, in words. It needs room for both: where a claim cannot hold the backup beside what it holds now, the restore is
+refused and nothing is changed.
 
 ## A local cluster on this PC (none is installed by the plugin)
 
@@ -119,7 +133,9 @@ checks that every address on the cards still answers.
 now), `scale(context, deployment, replicas)`, `restart(context, deployment)`, `delete_pod(context, pod, gone)`,
 `logs(context, pod, container, lines, previous)` (100 lines unless given, at most 2,000). A deployment and a pod are
 named `namespace/name`; a context by its name (`kubectl:name` when two kubectls know one name). A refusal that `gone`
-accepts names it (`accept`), and the page asks a second confirmation before sending it.
+accepts names it (`accept`), and the page asks a second confirmation before sending it. Who may ask: `refresh` is a
+read anyone here may ask (`READ_HOOKS`); every change, a cluster's settings and, since 0.3.4, `logs` are the page's
+alone (`PAGE_ONLY_HOOKS`). The command line calls the code itself: that is not an ask.
 
 Since 0.3.0, beside the base's service hooks (`hosting`, `service_plan`, `approve_plan`, `apply_plan` and the rest):
 `set_cluster(context, namespace, storage_class, create)` and `set_claim_size(context, service, size)`; since 0.3.1 the

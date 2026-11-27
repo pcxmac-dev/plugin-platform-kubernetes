@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plugin-platform-kubernetes"
-version = "0.3.3"  # the plugin's own release (CHANGELOG.md); the app shows it on the Plugins view
+version = "0.3.4"  # the plugin's own release (CHANGELOG.md); the app shows it on the Plugins view
 description = "Kubernetes for Liminal: the clusters kubectl knows (this machine's kubectl, or one inside Liminal's WSL distributions), each context's nodes, namespaces, pods, deployments and services, and the changes the platform's page confirms; and Liminal's services hosted on this machine's clusters."
 readme = "README.md"
 requires-python = ">=3.10"

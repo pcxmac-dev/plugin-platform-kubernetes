@@ -35,12 +35,20 @@ a NetworkPolicy (`liminal-<owner>-<name>`): its pods take nothing in but from ea
 A seed, a backup, a restore and a stopped service's readable file go through a throwaway pod of the service's own image
 (it needs a shell and tar there: an image pinned without tar can take no seed), run as its volume's owner, deleted at
 once. Never a privileged container, a capability, a hostPath, a hostPort, the host's network, PID or IPC namespace, a
-service account token, a controller that restarts a pod, or a namespace of its own making."""
+service account token, a controller that restarts a pod, or a namespace of its own making.
+
+A backup and a restore are streams (0.3.4; the review of 2026-11-26, F5 and F6): `kubectl exec` with
+`--request-timeout=0` (STREAM: no request timeout meant for a read or a change cuts it), its process given BACKUP_S;
+the tar written to its file by kubectl itself and read back from its file by kubectl itself (`source`), never held in
+this process. A backup is kept only once it is whole (`whole_tar`: every entry's bytes there, the archive's end after
+the last), and a restore unpacks the backup beside what the volume holds, checks that it arrived whole, and only then
+sets the old aside, moves the new up and deletes the old last (RESTORE)."""
 from __future__ import annotations
 
 import json
 import re
 import shlex
+import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping
@@ -55,7 +63,42 @@ from .kubectl import log_lines
 MANAGER = "liminal"  # the server-side apply's field manager
 READ = "--request-timeout=15s"
 CHANGE = "--request-timeout=60s"
+# 0.3.4: a backup's and a restore's `kubectl exec` is one stream that runs as long as the claim is large: no request
+# timeout (kubectl: "a value of zero means don't timeout requests"); its process's own timeout, BACKUP_S, bounds it
+STREAM = "--request-timeout=0"
 READ_S, CHANGE_S, WAIT_S, BACKUP_S = 60.0, 300.0, 300, 3600.0
+COPY_S = int(BACKUP_S) + WAIT_S + 60  # a throwaway copy pod lives this long at most: longer than the step it serves
+BLOCK = 512  # a tar's block
+STAGE = ".liminal-restore"  # where a backup is unpacked inside its volume, beside what the volume holds
+ASIDE = ".liminal-old"  # where what the volume held is set aside (renamed) while the backup is moved up
+# A restore, inside the throwaway pod, the tar on its standard input, the backup's last entry as $1. Nothing the volume
+# holds is touched before the backup is unpacked whole beside it (tar ended well, and its last entry is there: a stream
+# cut between two entries ends well too); then the old is set aside by renames, the new moved up, and the old deleted
+# last, so that the long delete comes after the data is in place. Every failure before the swap leaves the volume as it
+# was and says so; one inside it says where each half is. What a backup took along of an earlier restore's leftovers
+# (its staging folder, what it set aside) is dropped from it only after the look for its last entry, which may be one
+# of them: tar writes a folder in its own order.
+RESTORE = "\n".join((
+    f"s=/v/{STAGE}",
+    # a name of its own for what is set aside: one left by a restore that was cut is the volume's, set aside with the rest
+    f'n=0; while [ -e "/v/{ASIDE}.$n" ] || [ -L "/v/{ASIDE}.$n" ]; do n=$((n+1)); done',
+    f"o=/v/{ASIDE}.$n",
+    'fail() { rm -rf "$s"; echo "$1: the volume was left as it was" >&2; exit 1; }',
+    'rm -rf "$s" && mkdir "$s" || fail "its staging folder could not be made"',
+    'tar -C "$s" -xf - || fail "the backup could not be unpacked beside what the volume holds (it was cut on its way, '
+    'or there is no room for both)"',
+    '[ -e "$s/$1" ] || [ -L "$s/$1" ] || fail "the backup did not arrive whole (its last entry is missing)"',
+    f'rm -rf "$s/{STAGE}" "$s"/{ASIDE}.*',
+    'chmod u+rwx "$s" && mkdir "$o" || fail "its folders could not be made ready for the swap"',
+    'back() { find "$o" -mindepth 1 -maxdepth 1 -exec mv {} /v/ \\; ; rmdir "$o"; fail "$1"; }',
+    f'find /v -mindepth 1 -maxdepth 1 ! -name {STAGE} ! -name "{ASIDE}.$n" -exec mv {{}} "$o"/ \\;',
+    f'[ -z "$(find /v -mindepth 1 -maxdepth 1 ! -name {STAGE} ! -name "{ASIDE}.$n" | head -n 1)" ] || '
+    'back "what the volume holds could not be set aside"',
+    'find "$s" -mindepth 1 -maxdepth 1 -exec mv {} /v/ \\;',
+    'rmdir "$s" || { echo "the backup is whole in $s and what the volume held is in $o, but not all of the backup '
+    'could be moved up" >&2; exit 1; }',
+    'rm -rf "$o" || echo "the backup is back; what the volume held before could not all be deleted: it is in $o" >&2',
+))
 MANAGED = ("app.kubernetes.io/managed-by", "liminal")
 KIND, SERVICE, PART = "liminal/kind", "liminal/service", "liminal/part"
 SUBNET = "liminal.k8s/held-subnet"  # what the firewall handed out (its pods take the cluster's own addresses)
@@ -134,6 +177,47 @@ def host_of(server: str) -> str:
 def is_here(server: str) -> bool:
     h = host_of(server).lower()
     return h in LOOPBACK or h.startswith("127.")
+
+
+def whole_tar(path, opener=open) -> tuple[int, str]:
+    """A tar file as it sits on this machine, read at its headers alone (never an entry's bytes; one header kept at a
+    time, whatever the archive's length): (its size, its last entry's name) once it is whole: every entry's bytes are
+    there, and after the last entry come the two empty blocks that end an archive. KubeFailed, in words, for one that
+    is cut short, empty or no tar: a backup that is not whole is never kept, and never put back (0.3.4). The name is
+    "" when the last entry's cannot be said on a command line as it is (bytes that are no UTF-8, a line break): the
+    entry before it then. `opener(path, "rb")`: `open` unless given (a test counts what is read)."""
+    p = Path(path)
+    try:
+        size = p.stat().st_size
+    except OSError:
+        raise KubeFailed(f"{p.name} is not there") from None
+    if size < 2 * BLOCK or size % BLOCK:
+        raise KubeFailed(f"{p.name} is not a whole tar ({size:,} bytes): it was cut short")
+    last = ""
+    try:
+        with opener(p, "rb") as raw:
+            with tarfile.open(fileobj=raw, mode="r:") as tar:
+                while True:
+                    member = tar.next()
+                    if member is None:
+                        break
+                    tar.members.clear()  # nothing kept of what was read
+                    name = str(member.name)
+                    try:
+                        name.encode("utf-8")
+                        plain = name.isprintable()
+                    except UnicodeError:
+                        plain = False
+                    if plain:
+                        last = name
+                end = tar.offset
+            raw.seek(end)
+            tail = raw.read(2 * BLOCK)
+    except (tarfile.TarError, EOFError, OSError, ValueError) as e:
+        raise KubeFailed(f"{p.name} is not a whole tar ({e}): it was cut short, or is no tar") from None
+    if len(tail) < 2 * BLOCK or tail.strip(b"\0"):
+        raise KubeFailed(f"{p.name} is not a whole tar: it ends after an entry, without the end of an archive (cut short)")
+    return size, last
 
 
 def others_in(items: list) -> list[str]:
@@ -227,10 +311,15 @@ class KubeRuntime(Runtime):
 
     # -- kubectl -------------------------------------------------------------------------------------------------------
     def run(self, *args, ns: bool = True, change: bool = False, timeout: float = READ_S, check: bool = True,
-            stdin: bytes | None = None, binary: bool = False, out: str | None = None):
-        argv = [f"--context={self.context}", CHANGE if change else READ, *(("-n", self.namespace) if ns else ()),
-                *map(str, args)]
-        code, stdout, stderr = self._call(*argv, timeout=timeout, stdin=stdin, binary=binary, out=out)
+            stdin: bytes | None = None, binary: bool = False, out: str | None = None, request: str | None = None,
+            source: str | None = None):
+        """kubectl with `args` in this context and namespace. Its request timeout is a read's or a change's unless
+        `request` says another (STREAM: a backup's or a restore's stream, bounded by `timeout`, its process's, alone).
+        `source` (0.3.4): a file whose bytes are its standard input, read by kubectl itself: never held here."""
+        argv = [f"--context={self.context}", request or (CHANGE if change else READ),
+                *(("-n", self.namespace) if ns else ()), *map(str, args)]
+        fed = {"source": source} if source is not None else {}  # named only when given: an older runner takes none
+        code, stdout, stderr = self._call(*argv, timeout=timeout, stdin=stdin, binary=binary, out=out, **fed)
         if check and code != 0:
             words = (stderr if isinstance(stderr, str) else (stderr or b"").decode("utf-8", "replace")).strip()
             raise KubeFailed(words.splitlines()[-1] if words else f"kubectl {args[0] if args else ''} failed ({code})")
@@ -787,7 +876,7 @@ class KubeRuntime(Runtime):
         if pvc is not None:
             sid = annotations(pvc).get("liminal.service", "")
         try:
-            self.apply([self._copy_pod(name, image, [(claim, "/v", ro)], self._owner_of(claim), ["sleep", "3600"],
+            self.apply([self._copy_pod(name, image, [(claim, "/v", ro)], self._owner_of(claim), ["sleep", str(COPY_S)],
                                        "copy", sid)])
             self.run("wait", "--for=condition=Ready", f"pod/{name}", f"--timeout={WAIT_S}s", change=True,
                      timeout=WAIT_S + 30)
@@ -797,20 +886,40 @@ class KubeRuntime(Runtime):
 
     def backup(self, volume: str, pinned: str, into: Path, line, cancelled) -> int:
         """The claim's files as one tar, through its own image's tar in a throwaway pod (`kubectl exec`), written to
-        `into`."""
-        self._with_copy(volume, pinned, True, lambda pod: self.run("exec", pod, "--", "tar", "-C", "/v", "-cf", "-",
-                                                                   ".", timeout=BACKUP_S, binary=True, out=str(into)))
+        `into` by kubectl itself. 0.3.4 (the review of 2026-11-26, F6): its stream carries no request timeout (it ran
+        under a read's 15 s) and has BACKUP_S as its process's; and the tar is kept only once it is whole (`whole_tar`:
+        a stream cut short that kubectl ended well on was kept as the backup). One that is not is deleted and the
+        backup fails, in words, before anything of the service is touched."""
         try:
-            return Path(into).stat().st_size
-        except OSError:
-            return 0
+            self._with_copy(volume, pinned, True, lambda pod: self.run(
+                "exec", pod, "--", "tar", "-C", "/v", "-cf", "-", ".", request=STREAM, timeout=BACKUP_S, binary=True,
+                out=str(into)))
+            size, _ = whole_tar(into)
+        except Exception:
+            try:
+                Path(into).unlink()
+            except OSError:
+                pass
+            raise
+        return size
 
     def restore(self, volume: str, pinned: str, source: Path, line, cancelled) -> int:
-        raw = Path(source).read_bytes()
-        self._with_copy(volume, pinned, False, lambda pod: self.run(
-            "exec", "-i", pod, "--", "sh", "-c", "find /v -mindepth 1 -delete && tar -C /v -xf -", change=True,
-            timeout=BACKUP_S, stdin=raw))
-        return len(raw)
+        """The claim's files put back from the tar `source`, through its own image's tar in a throwaway pod. 0.3.4 (the
+        review of 2026-11-26, F5): the tar is checked whole on this machine before the cluster is asked anything; it is
+        read by kubectl itself from its file (it was read whole into this process, and held again by its pipe); its
+        stream carries no request timeout and has BACKUP_S as its process's; and the volume is no longer emptied
+        first: RESTORE unpacks the backup beside what the volume holds and swaps only once it is whole there. The
+        volume's own folder keeps its mode and owner: its entries are what is put back."""
+        size, last = whole_tar(source)
+        code, _, said = self._with_copy(volume, pinned, False, lambda pod: self.run(
+            "exec", "-i", pod, "--", "sh", "-c", RESTORE, "sh", last, request=STREAM, timeout=BACKUP_S,
+            source=str(source), check=False))
+        words = [w.strip()[:300] for w in str(said or "").splitlines() if w.strip()]
+        if code != 0:  # tar's own reason, then what the script said of the volume
+            raise KubeFailed("; ".join(words[-2:]) if words else f"the restore of {volume} failed ({code})")
+        for w in words:  # what its pod said while it ended well: what is left of the old, if anything
+            line(w)
+        return size
 
     def logs(self, container: str, lines: int) -> list[str]:
         """Its Pod's last lines, running or ended (a crashed one stays, so its last words are read); none once it was

@@ -116,7 +116,8 @@ KUBECTL_CLI = Api(
         Call("kubectl events", "the cluster's events", "Reading objects", docs=_cmd("events")),
         Call("kubectl exec POD -- COMMAND", "a command run in a container", "Logs and debugging", docs=_cmd("exec"),
              writes=True, used=("a service's readable file (cat, its spec names it), an update's backup (tar -c) and a "
-                                "rollback's restore (tar -x) through its own image in a throwaway pod")),
+                                "rollback's restore (tar -x beside what the claim holds, then swapped: 0.3.4) through "
+                                "its own image in a throwaway pod; a backup's and a restore's with --request-timeout=0")),
         Call("kubectl port-forward POD PORT", "a local port forwarded to a pod", "Logs and debugging",
              docs=_cmd("port-forward")),
         Call("kubectl top pod", "pods' processor and memory use (the metrics server's)", "Logs and debugging",

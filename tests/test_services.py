@@ -9,7 +9,10 @@ booted."""
 from __future__ import annotations
 
 import copy
+import io
 import json
+import re
+import tarfile
 
 import pytest
 
@@ -708,3 +711,222 @@ def test_a_volume_that_needs_more_than_the_claim_size_you_set_is_refused(world):
         world.jenkins.call("service_plan", "install", "jenkins/ci", big, "default", {})
     world.set("size", "40Gi", "jenkins/ci")
     assert world.jenkins.call("service_plan", "install", "jenkins/ci", big, "default", {})["plan"]
+
+
+# -- 0.3.4: a backup and a restore are streams, kept and put back only whole (the review of 2026-11-26, F5 and F6) -------
+FILES = {"a.xml": b"<a/>" * 200, "config.xml": b"<old/>"}  # a.xml: 800 bytes, so a header and two blocks in the tar
+A_ENDS = 1536  # where a.xml's entry ends in the backup's tar, and config.xml's begins
+SINCE = {"config.xml": b"<converted/>", "since.xml": b"<s/>"}  # what the volume holds after the update
+
+
+def updated(world, files=FILES):
+    """A service installed, holding `files`, then updated: its backup's tar."""
+    world.grant()
+    world.carry("install", spec(), target="default")
+    world.fake.files[HOME] = dict(files)
+    _, end = world.carry("update", newer())
+    assert end["ok"], end
+    [stamp] = (world.k8s.out.folder / "containers" / "backups" / "jenkins-ci").iterdir()
+    return stamp / "home.tar"
+
+
+def execs(world, since=0):
+    return [c for c in world.fake.calls[since:] if c["verb"] == "exec"]
+
+
+def request_timeouts(call):
+    return [a for a in call["argv"] if a.startswith("--request-timeout=")]
+
+
+def test_a_backup_and_a_restore_are_streams_under_their_own_timeout(world):
+    """F6: the backup's `kubectl exec` carried a read's --request-timeout=15s, the restore's a change's 60s, each beside
+    a process timeout of an hour. F5: the restore read the whole tar into this process and handed it over as bytes."""
+    backup = updated(world)
+    [saved] = execs(world)
+    assert request_timeouts(saved) == ["--request-timeout=0"] and S.STREAM == "--request-timeout=0"
+    assert saved["timeout"] == S.BACKUP_S == 3600.0 and saved["out"] == str(backup) and saved["stdin"] is None
+    assert saved["args"][1:] == [HOME + "-copy", "--", "tar", "-C", "/v", "-cf", "-", "."]
+    pods = [i for c in world.fake.calls if c["verb"] == "apply" for i in json.loads(c["stdin"])["items"]
+            if i["kind"] == "Pod" and i["metadata"]["name"] == HOME + "-copy"]
+    assert pods and all(p["spec"]["containers"][0]["command"] == ["sleep", str(S.COPY_S)] for p in pods)
+    assert S.COPY_S > S.BACKUP_S + S.WAIT_S  # the copy pod outlives the step it serves
+    world.fake.files[HOME] = dict(SINCE)
+    asked = len(world.fake.calls)
+    _, end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"], end
+    [put] = execs(world, asked)
+    assert request_timeouts(put) == ["--request-timeout=0"] and put["timeout"] == S.BACKUP_S
+    assert put["stdin"] is None and put["source"] == str(backup)  # read from its file by kubectl itself
+    assert put["args"][1:] == ["-i", HOME + "-copy", "--", "sh", "-c", S.RESTORE, "sh", "./config.xml"]
+    assert world.fake.files[HOME] == FILES and world.fake.pod(HOME + "-copy") is None  # what it held since is gone
+    assert any(f"put back from {backup.parent.name} ({backup.stat().st_size:,} bytes)" in line for line in end["lines"])
+
+
+@pytest.mark.parametrize("cut, why", ((700, "(700 bytes): it was cut short"),
+                                      (A_ENDS, ": it ends after an entry, without the end of an archive (cut short)"),
+                                      (A_ENDS + 512, "(unexpected end of data): it was cut short, or is no tar")))
+def test_a_backup_cut_short_is_not_kept_and_the_update_stops_before_anything_is_touched(world, cut, why):
+    """F6: a stream that ended early while kubectl ended well left a cut tar, kept as the backup the next rollback would
+    put back. Cut inside an entry, between two entries, or after an entry's header: none is kept."""
+    world.grant()
+    world.carry("install", spec(), target="default")
+    world.fake.files[HOME] = dict(FILES)
+    world.fake.cut_backup = cut
+    _, end = world.carry("update", newer())
+    assert end["ok"] is False and end["answer"]["said"] == "home.tar is not a whole tar" + (" " if why[0] == "(" else "") + why
+    folder = world.k8s.out.folder / "containers" / "backups" / "jenkins-ci"
+    assert [f.name for d in folder.iterdir() for f in d.iterdir()] == []  # nothing of it is kept
+    assert world.fake.pod(CTRL)["spec"]["containers"][0]["image"].endswith(DIG)  # the service as it was: not updated
+    assert world.fake.part(CTRL + "-previous") is None and world.fake.files[HOME] == FILES
+    assert world.fake.pod(HOME + "-copy") is None
+
+
+def test_a_backup_that_is_not_whole_on_this_machine_is_never_put_back(world):
+    backup = updated(world)
+    backup.write_bytes(backup.read_bytes()[:A_ENDS])  # cut between its two entries since it was made
+    world.fake.files[HOME] = dict(SINCE)
+    asked = len(world.fake.calls)
+    _, end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"] is False and end["answer"]["said"] == (
+        "home.tar is not a whole tar: it ends after an entry, without the end of an archive (cut short)")
+    assert world.fake.files[HOME] == SINCE
+    # refused before the cluster is asked anything for it: no copy pod, no exec
+    assert execs(world, asked) == [] and not any((HOME + "-copy").encode() in (c["stdin"] or b"")
+                                                 for c in world.fake.calls[asked:])
+
+
+@pytest.mark.parametrize("cut, room, said", (
+    (A_ENDS + 512, None, "tar: Unexpected EOF in archive; the backup could not be unpacked beside what the volume holds "
+                         "(it was cut on its way, or there is no room for both): the volume was left as it was"),
+    (A_ENDS, None, "the backup did not arrive whole (its last entry is missing): the volume was left as it was"),
+    (None, 500, "tar: ./config.xml: Cannot write: No space left on device; the backup could not be unpacked beside what "
+                "the volume holds (it was cut on its way, or there is no room for both): the volume was left as it was")))
+def test_a_restore_that_does_not_arrive_whole_or_finds_no_room_leaves_the_volume_as_it_was(world, cut, room, said):
+    """F5: the volume was emptied first, so a stream cut on its way (inside an entry: tar fails; between two: tar ends
+    well on half a backup) or a volume without room left it empty or half filled. The backup on this machine is whole
+    in each case: what fails is its way there."""
+    backup = updated(world)
+    world.fake.files[HOME] = dict(SINCE)
+    world.fake.cut, world.fake.room = cut, room
+    _, end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"] is False and end["answer"]["said"] == said
+    assert world.fake.files[HOME] == SINCE and world.fake.pod(HOME + "-copy") is None
+    assert S.whole_tar(backup)[1] == "./config.xml"  # the backup itself is whole, and still there
+
+
+def test_a_backup_that_took_an_earlier_restores_leftovers_along_is_put_back_without_them(world):
+    """What a restore that was cut left in a claim (.liminal-old.N, .liminal-restore) is in the next backup, and can be
+    its last entry (tar writes a folder in its own order): the script looks for the last entry first and drops the
+    leftovers after. Dropped first, a whole backup was refused for its last entry."""
+    backup = updated(world)
+    with tarfile.open(backup, "w") as tar:  # written here in the order a folder gave them, a leftover last
+        for path, raw in (("./config.xml", b"<old/>"), ("./.liminal-restore/half.xml", b"<h/>"),
+                          ("./.liminal-old.0/was.xml", b"<w/>")):
+            info = tarfile.TarInfo(path)
+            info.size, info.mtime = len(raw), 0
+            tar.addfile(info, io.BytesIO(raw))
+    world.fake.files[HOME] = dict(SINCE)
+    asked = len(world.fake.calls)
+    _, end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"], end
+    [put] = execs(world, asked)
+    assert put["args"][-1] == "./.liminal-old.0/was.xml"  # the last entry named to the script: one of the leftovers
+    assert world.fake.files[HOME] == {"config.xml": b"<old/>"}
+
+
+def test_the_restore_script_touches_nothing_of_the_volume_before_the_backup_is_whole_beside_it():
+    """The script as it was seen to run, once, by hand (a real sh and dash, GNU tar and find, over scratch folders: no
+    test starts a process): its text, and the order that makes it safe."""
+    lines = S.RESTORE.splitlines()
+    assert lines == [
+        "s=/v/.liminal-restore",
+        'n=0; while [ -e "/v/.liminal-old.$n" ] || [ -L "/v/.liminal-old.$n" ]; do n=$((n+1)); done',
+        "o=/v/.liminal-old.$n",
+        'fail() { rm -rf "$s"; echo "$1: the volume was left as it was" >&2; exit 1; }',
+        'rm -rf "$s" && mkdir "$s" || fail "its staging folder could not be made"',
+        'tar -C "$s" -xf - || fail "the backup could not be unpacked beside what the volume holds (it was cut on its way, '
+        'or there is no room for both)"',
+        '[ -e "$s/$1" ] || [ -L "$s/$1" ] || fail "the backup did not arrive whole (its last entry is missing)"',
+        'rm -rf "$s/.liminal-restore" "$s"/.liminal-old.*',
+        'chmod u+rwx "$s" && mkdir "$o" || fail "its folders could not be made ready for the swap"',
+        'back() { find "$o" -mindepth 1 -maxdepth 1 -exec mv {} /v/ \\; ; rmdir "$o"; fail "$1"; }',
+        'find /v -mindepth 1 -maxdepth 1 ! -name .liminal-restore ! -name ".liminal-old.$n" -exec mv {} "$o"/ \\;',
+        '[ -z "$(find /v -mindepth 1 -maxdepth 1 ! -name .liminal-restore ! -name ".liminal-old.$n" | head -n 1)" ] || '
+        'back "what the volume holds could not be set aside"',
+        'find "$s" -mindepth 1 -maxdepth 1 -exec mv {} /v/ \\;',
+        'rmdir "$s" || { echo "the backup is whole in $s and what the volume held is in $o, but not all of the backup '
+        'could be moved up" >&2; exit 1; }',
+        'rm -rf "$o" || echo "the backup is back; what the volume held before could not all be deleted: it is in $o" >&2']
+    at = [next(i for i, line in enumerate(lines) if line.startswith(start)) for start in (
+        'tar -C "$s" -xf -', '[ -e "$s/$1" ]', "find /v ", 'find "$s" ', 'rm -rf "$o"')]
+    assert at == sorted(at) and len(set(at)) == 5  # unpacked, found whole, the old set aside, the new moved up, the old deleted
+    # what a backup took along of an earlier restore's leftovers is dropped right after the look for its last entry,
+    # which may be one of them, never before
+    assert lines.index('rm -rf "$s/.liminal-restore" "$s"/.liminal-old.*') == at[1] + 1
+    for line in lines[:at[2]]:  # before the swap, nothing is removed or moved but its own staging folder
+        if not line.startswith("back()"):
+            assert " mv " not in line and all(x.startswith('"$s') for x in line.split("rm -rf ")[1:]), line
+    assert all("the volume was left as it was" not in line for line in lines[at[2] + 2:])  # never said once the swap began
+
+
+class Counting:
+    """A file that counts what is read of it."""
+
+    def __init__(self, path, mode):
+        self.f, self.read_bytes = open(path, mode), 0
+
+    def read(self, n=-1):
+        got = self.f.read(n)
+        self.read_bytes += len(got)
+        return got
+
+    def __getattr__(self, name):
+        return getattr(self.f, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+def test_a_tar_is_found_whole_from_its_headers_alone(tmp_path, monkeypatch):
+    big = {"a/first.bin": b"\0" * (3 << 20), "b/second.bin": b"x" * (1 << 20), "c.txt": b"last"}
+    raw = tar_of(big)
+    whole = tmp_path / "whole.tar"
+    whole.write_bytes(raw)
+    opened = []
+
+    def opener(path, mode):
+        opened.append(Counting(path, mode))
+        return opened[-1]
+    assert S.whole_tar(whole, opener) == (len(raw), "./c.txt") == S.whole_tar(whole)
+    assert opened[0].read_bytes < 8192 < (4 << 20) < len(raw)  # three headers and the archive's end: never an entry's bytes
+    walked, real = [], tarfile.open
+    monkeypatch.setattr(tarfile, "open", lambda *a, **k: walked.append(real(*a, **k)) or walked[-1])
+    S.whole_tar(whole)
+    monkeypatch.undo()
+    assert walked[0].members == []  # no entry kept as it walks: a claim of a million files costs no more than one
+    ends = []
+    with tarfile.open(whole, "r:") as tar:
+        while tar.next() is not None:
+            ends.append(tar.offset)
+    for name, cut, why in (("inside", ends[0] - 4096, "unexpected end of data"), ("between", ends[1], "ends after an entry"),
+                           ("header", ends[1] + 512, "unexpected end of data"), ("odd", ends[2] + 100, "bytes): it was cut short"),
+                           ("one-block", ends[2] + 512, "ends after an entry"), ("empty", 0, "(0 bytes): it was cut short")):
+        part = tmp_path / f"{name}.tar"
+        part.write_bytes(raw[:cut])
+        with pytest.raises(S.KubeFailed, match=re.escape(f"{name}.tar is not a whole tar")) as refused:
+            S.whole_tar(part)
+        assert why in str(refused.value), (name, str(refused.value))
+    (tmp_path / "exact.tar").write_bytes(raw[:ends[2] + 1024])  # its last entry and the two empty blocks: whole
+    assert S.whole_tar(tmp_path / "exact.tar") == (ends[2] + 1024, "./c.txt")
+    (tmp_path / "noise.tar").write_bytes(b"\x07not a tar at all" * 256)
+    with pytest.raises(S.KubeFailed, match="noise.tar is not a whole tar"):
+        S.whole_tar(tmp_path / "noise.tar")
+    with pytest.raises(S.KubeFailed, match="gone.tar is not there"):
+        S.whole_tar(tmp_path / "gone.tar")
+    (tmp_path / "none.tar").write_bytes(tar_of({}))  # an empty volume's: no entry, and whole
+    assert S.whole_tar(tmp_path / "none.tar") == (10240, "")
+    (tmp_path / "odd-name.tar").write_bytes(tar_of({"a.txt": b"a", "z\nlast": b"z"}))
+    assert S.whole_tar(tmp_path / "odd-name.tar")[1] == "./a.txt"  # a name no command line carries: the entry before it

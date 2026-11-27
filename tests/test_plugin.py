@@ -42,6 +42,7 @@ class FakeCluster:
         self.answering, self.server, self.forbidden = answering, server, set(forbidden)
         self.items = copy.deepcopy(ITEMS)
         self.asked: list[list[str]] = []
+        self.log: str | None = None  # a pod's log when not the recorded one
 
     def find(self, kind, ns, name):
         return next((i for i in self.items if i["kind"] == kind and i["metadata"]["name"] == name
@@ -85,7 +86,8 @@ class FakeCluster:
             self.items.remove(self.find("Pod", ns, args[2]))
             return 0, f'pod "{args[2]}" deleted\n', ""
         if args[0] == "logs":
-            return 0, recorded("pod-logs.txt"), 'Defaulted container "worker" out of: worker, sidecar\n'
+            said = 'Defaulted container "worker" out of: worker, sidecar\n'
+            return 0, recorded("pod-logs.txt") if self.log is None else self.log, said
         return 1, "", f"unknown command: kubectl {' '.join(args)}"
 
 
@@ -468,3 +470,119 @@ def test_the_command_line(monkeypatch, capsys):
     monkeypatch.setattr(cli, "MACHINE", q)
     assert cli.main(["status"]) == 1 and cli.main(["contexts"]) == 1 and cli.main(["pods"]) == 1
     assert booted(wsl.calls) == []
+
+
+# -- 0.3.4: a pod's log is read from the page alone (the review of 2026-11-26, F2) ---------------------------------------
+UNLOCK = "5f0a1c9e7b3d4e2f8a6b0c1d2e3f4a5b"
+
+
+def test_a_pods_log_is_read_only_from_the_page():
+    """Jenkins prints its unlock password into its pod's log, and a log is read with the kubeconfig's rights, of any pod
+    in any namespace of any context. As a read (until 0.3.3), any plugin and any program on this machine, through the
+    platform, had those lines. Another plugin's ask and an ask that names no one are refused before kubectl is asked
+    anything; the page's own ask reads them as before. Asked through the library's own App, whose ask names who asks as
+    the platform's does."""
+    asking = pytest.importorskip("liminal_libs.apps.asking", reason="no hook is asked only from its page before liminal-libs 1.66.0")
+    from liminal_libs import internal
+    from liminal_libs.apps import App
+    from liminal_libs.machines.plugin import MachinePlugin
+
+    class Neighbour(MachinePlugin):
+        name, title = "neighbour", "Neighbour"
+
+        def wants(self, hook, *args):
+            """Not a hook: one of Kubernetes' asked through the app."""
+            return self.app.ask("kubernetes", hook, *args)
+
+    class Platform(App):
+        NAME, TITLE, ICON = "platform", "Platform", "chip"
+
+        def from_page(self, hook, *args):
+            with asking.asking(asking.PAGE):
+                return self.ask("kubernetes", hook, *args)
+
+    k = two_clusters()
+    cluster = k.clusters["kind-liminal"]
+    cluster.log = ("2026-11-08T09:30:01.000000000Z Please use the following password to proceed to installation:\n"
+                   f"2026-11-08T09:30:01.100000000Z {UNLOCK}\n")
+    p, _ = here(k)
+    assert "logs" in internal.page_only(p) and "logs" not in internal.declared(p, "READ_HOOKS")
+    audience = getattr(internal, "audience", None)  # liminal-libs 1.107.0: what the platform asks its login for
+    assert audience is None or audience(p, "logs") == "page"
+    assert asking.refusal(p, "logs", asking.PAGE) == ""
+    assert asking.refusal(p, "logs", "neighbour") == ("kubernetes's logs is asked only from its page, never by another "
+                                                      "plugin: neighbour asked it.")
+    assert asking.refusal(p, "logs", None) == ("kubernetes's logs is asked only from its page. This ask names no asker: "
+                                               "neither the page nor a plugin.")
+    app, neighbour = Platform(log=lambda m: None, login=None), Neighbour()
+    app.attach(p)
+    app.attach(neighbour)
+    try:
+        args = ("kind-liminal", "ci-services/liminal-jenkins-ci-controller", "controller", 200)
+        for ask in (lambda: neighbour.wants("logs", *args), lambda: app.ask("kubernetes", "logs", *args)):
+            with pytest.raises(asking.AskRefused, match="kubernetes's logs is asked only from its page") as refused:
+                ask()
+            assert refused.value.status == 403 and refused.value.hook == "logs" and UNLOCK not in str(refused.value)
+        assert k.calls == [] and cluster.asked == []  # refused before kubectl is asked anything
+        got = app.from_page("logs", *args)
+        assert got["ok"] and any(line.endswith(UNLOCK) for line in got["lines"])
+        assert ["-n", "ci-services", "logs", "liminal-jenkins-ci-controller", "-c", "controller", "--tail", "200",
+                "--timestamps"] in cluster.asked
+        assert neighbour.wants("refresh")["ok"]  # a read, as before
+    finally:
+        app.detach(neighbour.name)
+        app.detach(p.name)
+
+
+def test_no_hook_is_left_undeclared():
+    """Closed by default (liminal-libs 1.107.0): every hook it adds says who may ask it, so none is left to the default
+    and the library's conformance has no warning. Its own are read from its words, so that part holds on an older
+    library, whose bases may say less."""
+    from liminal_libs import internal
+    from liminal_libs.machines.containerhost import ContainerHost
+    from liminal_libs.sources import conformance
+
+    p, _ = here(two_clusters())
+    said = {h for word in ("READ_HOOKS", "SERVICE_HOOKS", "PLUGIN_ONLY_HOOKS", "PAGE_ONLY_HOOKS")
+            for h in internal.declared(p, word)} | {t.as_dict()["hook"] for t in getattr(p, "TABS", ())}
+    own = [h for h in KubernetesPlugin.HOOKS if h not in ContainerHost.HOOKS]
+    assert set(own) >= {"choose_context", "choose_namespace", "refresh", "scale", "restart", "delete_pod", "logs"}
+    assert [h for h in own if h not in said] == []
+    assert set(internal.declared(p, "READ_HOOKS")) & set(own) == {"refresh"}  # its one read anyone here may ask
+    warnings = getattr(conformance, "warnings", None)  # liminal-libs 1.107.0
+    assert warnings is None or warnings(p) == []
+
+
+# -- 0.3.4: a service's command reads a file as its standard input itself (the review of 2026-11-26, F5) ----------------
+def test_a_service_command_reads_its_source_file_itself(monkeypatch, tmp_path):
+    """A backup put back is never read into this process: its file is opened and handed to kubectl as its standard
+    input (the command reads it), closed once the command ended; bytes and a file together are refused."""
+    seen = {}
+
+    def recording(args, **kw):
+        seen.update(args=args, **kw)
+        seen["fed"] = kw["stdin"].read(5) if hasattr(kw.get("stdin"), "read") else None  # the command reads it, not we
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+    monkeypatch.setattr(subprocess, "run", recording)
+    backup = tmp_path / "home.tar"
+    backup.write_bytes(b"tar's bytes, as large as a claim")
+    assert kc.service_run(["kubectl", "exec", "-i", "pod"], 3600, source=str(backup)) == (0, "", "")
+    assert "input" not in seen and seen["fed"] == b"tar's" and seen["timeout"] == 3600
+    assert Path(seen["stdin"].name) == backup and seen["stdin"].mode == "rb" and seen["stdin"].closed
+    assert kc.service_run(["kubectl", "apply"], 5, stdin=b"{}") == (0, "", "") and seen["input"] == b"{}"
+    assert kc.service_run(["kubectl", "get"], 5) == (0, "", "") and seen["stdin"] is subprocess.DEVNULL
+    with pytest.raises(kc.KubeError, match="from bytes or from a file, not both"):
+        kc.service_run(["kubectl", "exec"], 5, stdin=b"x", source=str(backup))
+    with pytest.raises(kc.KubeError, match="gone.tar could not be read"):
+        kc.service_run(["kubectl", "exec"], 5, source=str(tmp_path / "gone.tar"))
+    # through the plugin: its own runner hands the file on by name; a test's plain stand-in takes none
+    given = {}
+    p = KubernetesPlugin(machines=[], which=lambda n: None,
+                         service_runner=lambda argv, timeout, **kw: given.update(kw) or (0, "", ""))
+    assert p._service_command(["kubectl"], 5, source=str(backup)) == (0, "", "") and given["source"] == str(backup)
+    given.clear()
+    p._service_command(["kubectl"], 5)
+    assert "source" not in given  # named only when a command has one: a runner written before 0.3.4 is asked as before
+    plain = KubernetesPlugin(machines=[], which=lambda n: None, runner=lambda argv, timeout: (0, "", ""))
+    with pytest.raises(Refusal, match="takes no standard input, bytes, file or wsl"):
+        plain._service_command(["kubectl"], 5, source=str(backup))
