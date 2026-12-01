@@ -132,6 +132,16 @@ def test_the_api_card_names_what_those_commands_send():
     assert not any(c.costs for a in kp.MACHINE.apis for c in a.calls)
 
 
+def test_the_card_says_a_part_is_kept_as_before_until_its_update_has_answered():
+    """0.3.5 (liminal-libs 1.111.1; the user, 2026-11-30: "Keep it until answered"): a part set aside is kept as
+    …-before until its update's new part has answered, then …-previous, the older one deleted only then: said where
+    the card names what a part's ConfigMap is written for."""
+    call = next(c for c in card(cards.KUBE_API).used
+                if c.name.startswith("PATCH /api/v1/namespaces/{namespace}/configmaps/"))
+    assert "…-before until its update's new part has answered" in call.used
+    assert "the older …-previous deleted only then" in call.used
+
+
 def test_its_facts_say_what_it_learned_and_ask_nothing():
     assert kp.KubernetesPlugin().api_facts() == {}  # nothing read yet: nothing asked
     p, k = flows()

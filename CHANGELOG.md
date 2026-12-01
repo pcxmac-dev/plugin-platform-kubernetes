@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.5 (2026-11-30, provisional)
+
+The user's answer of 2026-11-30 to what NL 6 left open ("Keep it until answered"). On liminal-libs 1.111.1; also holds
+on 1.111.0 and 1.110.1, where the tests of the library's part are skipped.
+
+- **A part set aside is kept as `…-before` until its update's new part has answered** (`KubeRuntime.keeps_before`,
+  `split`, `rename`, `remove`, `BEFORE`, `KEPT`). The cluster's runtime kept no `…-before`: an update renamed the
+  current part `…-previous` at once, so liminal-libs deleted the older `…-previous` before the swap, an update whose
+  new part never answered left nothing to go back to, and the fit said "undo: differs". A ConfigMap is renamed
+  whatever its state and its name is the cluster's own, so the runtime keeps that name now: liminal-libs 1.111.1
+  keeps the older `…-previous` until the new part has answered and deletes it only then, and a Roll back… after a
+  failed update goes back to it. A `…-before` is read as a part kept for a rollback (never started; its row's role
+  "previous"); it is named on to `…-previous` or back, never from `…-previous` to `…-before`; the part's Service,
+  Secret and policy stay while any of its three ConfigMaps is there. The fit no longer says "undo: differs", and
+  after a restart of the platform an update that was not proven is read back from the cluster (liminal-libs
+  1.111.0's guard "On the container itself"), as on Docker. The card says it.
+- Tests: a `…-before` part read as a previous one, named on or back, and holding its Service; while a second update's
+  new part is waited for, all three ConfigMaps are there, and the older one is deleted only once the new one has
+  answered; a second update whose new part never answers keeps it, and the Roll back… goes back to it (these two
+  skipped before liminal-libs 1.111.1); the fit says no "undo"; the card. Each piece taken out once fails one of them
+  (5 of 5), and the library's two pieces taken out fail them too (2 of 2).
+
 ## 0.3.4 (2026-11-27)
 
 Three findings of the review of 2026-11-26 (item 14), each P2. No new requirement.

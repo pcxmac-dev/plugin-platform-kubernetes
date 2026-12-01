@@ -223,7 +223,9 @@ KUBERNETES_API = Api(
         Call("GET /api/v1/namespaces/{namespace}/configmaps/{name}", "one config map", "Core",
              used="a service's part read back", docs=_CONFIG),
         Call("PATCH /api/v1/namespaces/{namespace}/configmaps/{name}", "a config map applied (server-side)", "Core",
-             used="a service's part kept, renamed for a rollback; its seeds for its seed pod", docs=_CONFIG, writes=True),
+             used=("a service's part kept, renamed for a rollback (0.3.5: …-before until its update's new part has "
+                   "answered, then …-previous, the older …-previous deleted only then); its seeds for its seed pod"),
+             docs=_CONFIG, writes=True),
         Call("DELETE /api/v1/namespaces/{namespace}/configmaps/{name}", "a config map deleted", "Core",
              used="a service's Remove…; the seeds once written", docs=_CONFIG, writes=True),
         Call("GET /api/v1/namespaces/{namespace}/secrets", "a namespace's Secrets", "Core",

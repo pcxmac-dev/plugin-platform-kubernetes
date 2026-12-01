@@ -64,7 +64,9 @@ a bare Pod while it runs (`restartPolicy: Never`: a crashed service stays down, 
 kept in a ConfigMap while it is stopped, a LoadBalancer Service for its ports (else a NodePort, said as "differs"), a
 Secret for its secrets and a NetworkPolicy for its ports; per volume a claim kept with Retain; per service a
 NetworkPolicy keeping other pods out. An update keeps the previous part for a rollback and backs the claims up first
-through the image's own tar. Remove keeps the claims; only Delete its data… (asked twice) deletes them and their files.
+through the image's own tar; since 0.3.5 it keeps the part it sets aside as `…-before` until its new part has
+answered, and the older `…-previous` until then (liminal-libs 1.111.1; the user, 2026-11-30: "Keep it until
+answered"). Remove keeps the claims; only Delete its data… (asked twice) deletes them and their files.
 Its "page" services are stopped when the platform stops and when you turn the plugin off.
 
 A backup and a restore are streams (0.3.4): `kubectl exec` with `--request-timeout=0` (a read's 15 s or a change's 60 s

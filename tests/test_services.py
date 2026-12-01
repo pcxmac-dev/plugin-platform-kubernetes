@@ -45,6 +45,9 @@ RESTORES_FIRST = hasattr(C, "Unchanged")
 # liminal-libs 1.111.0 (the user, 2026-11-30: "Label with its backup"): a part names the backup its update made, and a
 # Roll back… puts back that one (it took the newest whole backup until then)
 LABELLED = hasattr(C, "BACKUP_LABEL")
+# liminal-libs 1.111.1 (the user, 2026-11-30: "Keep it until answered"): the older …-previous stays until the update's
+# new part has answered, where the runtime keeps the one it sets aside under …-before (0.3.5 does)
+KEPT_UNTIL_ANSWERED = hasattr(C, "PREVIOUS_KEPT_UNTIL_ANSWERED")
 
 
 class Frame(App):
@@ -170,8 +173,8 @@ def test_k3s_inside_liminal_ubuntu_is_its_target(world):
     assert "Liminal-Ubuntu's virtual disk" in t["where_data"] and "local-path" in t["where_data"]
     fit = t["fit"]
     assert fit["takes"] == "" and fit["parts"]["ports"]["fit"] == "exact"
-    assert {k for k, a in fit["parts"].items() if a["fit"] == "differs"} == {"pull", "network"} | (
-        {"undo"} if RESTORES_FIRST else set())
+    # 0.3.5: a part set aside is kept as …-before (keeps_before), so no library says "undo: differs" here any more
+    assert {k for k, a in fit["parts"].items() if a["fit"] == "differs"} == {"pull", "network"}
     assert "restartPolicy Never" in fit["parts"]["lifecycle"]["words"]  # decision 6: nothing restarts it
     assert "20Gi" in fit["parts"]["volumes"]["words"] and "local-path" in fit["parts"]["volumes"]["words"]
 
@@ -482,6 +485,92 @@ def test_an_unhealthy_update_is_undone(tmp_path):
     assert end["done"] and not end["ok"]
     assert w.fake.pod(CTRL)["spec"]["containers"][0]["image"].endswith(DIG)
     assert w.fake.part(CTRL + "-previous") is None and w.fake.find("Service", NS, CTRL) is not None
+
+
+def _image_of(cm) -> str:
+    return json.loads(cm["data"]["pod"])["spec"]["containers"][0]["image"]
+
+
+def _kept(world) -> list[str]:
+    """The controller's ConfigMaps there are: its own, its …-before, its …-previous."""
+    return [n for n in (CTRL, CTRL + "-before", CTRL + "-previous") if world.fake.part(n) is not None]
+
+
+def _third():
+    s = newer()
+    s["parts"][0]["image"]["digest"] = THIRD
+    return s
+
+
+def test_a_part_set_aside_as_before_is_read_as_previous_named_on_or_back_and_holds_its_service(world):
+    """0.3.5 (liminal-libs 1.111.1; the user, 2026-11-30: "Keep it until answered"): the cluster keeps the part an
+    update sets aside under …-before (keeps_before). It is read as a previous part and never started; it is named on
+    to …-previous, or back, never from …-previous to …-before; and the part's Service, Secret and policy stay while
+    any of its three ConfigMaps is there (an update has them all at once: its new part, …-before, …-previous)."""
+    world.grant()
+    world.carry("install", spec(), target="default")
+    _, end = world.carry("update", newer())
+    assert end["ok"], end
+    rt = world.k8s.runtime_of(world.k8s.target("default"))
+    assert rt.keeps_before() is True
+    rt.stop(CTRL, 5)
+    rt.rename(CTRL, CTRL + "-before")  # as an update sets the current part aside
+    assert _kept(world) == [CTRL + "-before", CTRL + "-previous"] and world.fake.pod(CTRL) is None
+    assert rt.state(CTRL + "-before")["role"] == "previous"
+    row = world.jenkins.call("hosted", "jenkins/ci")
+    assert sorted(p["container"] for p in row["previous"]["parts"]) == [CTRL + "-before", CTRL + "-previous"]
+    with pytest.raises(Refusal, match="is kept for a rollback"):
+        rt.start(CTRL + "-before")
+    with pytest.raises(Refusal, match="on from …-before to …-previous"):
+        rt.rename(CTRL + "-previous", CTRL + "-before")
+    rt.remove(CTRL + "-previous")  # the older one, as an update removes it once its new part has answered
+    assert world.fake.find("Service", NS, CTRL) is not None  # the part's own: its …-before is still there
+    rt.rename(CTRL + "-before", CTRL + "-previous")  # named on
+    assert _kept(world) == [CTRL + "-previous"] and _image_of(world.fake.part(CTRL + "-previous")).endswith(NEWER)
+    rt.rename(CTRL + "-previous", CTRL)  # and back
+    assert _kept(world) == [CTRL] and world.fake.find("Service", NS, CTRL) is not None
+
+
+@pytest.mark.skipif(not KEPT_UNTIL_ANSWERED, reason="liminal-libs before 1.111.1 deletes the older …-previous first")
+def test_an_update_keeps_the_older_previous_part_until_its_new_one_has_answered(world):
+    world.grant()
+    world.carry("install", spec(), target="default")
+    _, end = world.carry("update", newer())
+    assert end["ok"], end
+    seen: list = []
+
+    def health(host, port, path):  # asked while the new part is waited for
+        seen.append(_kept(world))
+        return True
+    world.k8s.out.health = health
+    _, end = world.carry("update", _third())
+    assert end["ok"], end
+    assert seen and all(k == [CTRL, CTRL + "-before", CTRL + "-previous"] for k in seen)  # all three meanwhile
+    assert _kept(world) == [CTRL, CTRL + "-previous"]
+    assert _image_of(world.fake.part(CTRL + "-previous")).endswith(NEWER)  # the one before; the older one deleted
+    assert world.fake.find("Service", NS, CTRL) is not None
+
+
+@pytest.mark.skipif(not KEPT_UNTIL_ANSWERED, reason="liminal-libs before 1.111.1 deletes the older …-previous first")
+def test_an_update_whose_new_part_never_answers_keeps_the_older_previous_to_go_back_to(world):
+    """The order the user answered (2026-11-30: "Keep it until answered"), on a cluster: the update's new part never
+    answered, and its undo named the one before back. The older …-previous was deleted before the swap, so a Roll back…
+    had nothing to go back to; it is kept now, and the Roll back… goes back to it."""
+    world.grant()
+    world.carry("install", spec(), target="default")
+    _, end = world.carry("update", newer())
+    assert end["ok"], end
+    world.healthy[0] = False
+    _, end = world.carry("update", _third())
+    assert end["done"] and not end["ok"]
+    assert world.fake.pod(CTRL)["spec"]["containers"][0]["image"].endswith(NEWER)  # named back, and started
+    assert _kept(world) == [CTRL, CTRL + "-previous"]
+    assert _image_of(world.fake.part(CTRL + "-previous")).endswith(DIG)  # the older one, kept to go back to
+    world.healthy[0] = True
+    _, end = world.carry("rollback")
+    assert end["ok"], end
+    assert world.fake.pod(CTRL)["spec"]["containers"][0]["image"].endswith(DIG) and _kept(world) == [CTRL]
+    assert world.fake.find("Service", NS, CTRL) is not None
 
 
 def test_seeds_go_into_a_new_claim_by_a_pod_of_its_own_image(world):

@@ -18,7 +18,9 @@ standard input (a Secret's value travels there alone, never on a command line), 
 service, named as the interface names a container (`liminal-<owner>-<name>-<part>`):
 - a ConfigMap of that name: the part as the interface's container is, kept while it is stopped (its Pod's manifest, its
   Service's and its ports' NetworkPolicy, and the interface's labels as its annotations); renamed to …-previous for a
-  rollback, as Docker's container is;
+  rollback, as Docker's container is: since 0.3.5 (liminal-libs 1.111.1; the user, 2026-11-30: "Keep it until
+  answered") kept as …-before while its update's new part has not answered, the older …-previous kept beside it until
+  then (`KubeRuntime.keeps_before`);
 - a bare Pod of that name while it runs, `restartPolicy: Never` (decision 6: nothing restarts it after a crash; a
   crashed Pod stays, its exit code and last lines read for the page), made by Start from the ConfigMap and deleted by
   Stop (given its terminationGracePeriodSeconds), so one Pod at most, the old one always gone before the new one;
@@ -114,6 +116,8 @@ KIND, SERVICE, PART = "liminal/kind", "liminal/service", "liminal/part"
 SUBNET = "liminal.k8s/held-subnet"  # what the firewall handed out (its pods take the cluster's own addresses)
 LOOPBACK = ("127.0.0.1", "localhost", "::1", "[::1]", "kubernetes.docker.internal")
 SUFFIX = "-previous"
+BEFORE = "-before"  # 0.3.5: the part an update set aside, until its new one has answered (containers.before_name)
+KEPT = (SUFFIX, BEFORE)  # the ends of a kept part's name: read as the previous one, never started
 SIZE = re.compile(r"^[1-9][0-9]{0,5}(Mi|Gi|Ti)$")  # a claim's size, as you set it
 # what every namespace holds of its own: not counted as another's objects
 OWN_OF_EVERY_NAMESPACE = {("ConfigMap", "kube-root-ca.crt")}
@@ -160,8 +164,12 @@ def labelled(labels: Mapping) -> dict:
 
 
 def split(container: str) -> tuple[str, bool]:
-    """A container's name as (its part's name, whether it names the previous one)."""
-    return (container[:-len(SUFFIX)], True) if container.endswith(SUFFIX) else (container, False)
+    """A container's name as (its part's name, whether it names one kept for a rollback: its …-previous, or since
+    0.3.5 its …-before, the one an update set aside until its new one has answered)."""
+    for end in KEPT:
+        if container.endswith(end):
+            return container[:-len(end)], True
+    return container, False
 
 
 def meta(obj: Mapping) -> dict:
@@ -338,6 +346,14 @@ class KubeRuntime(Runtime):
     your network)."""
 
     mechanism = "kubernetes"
+
+    def keeps_before(self) -> bool:
+        """0.3.5 (liminal-libs 1.111.1; the user, 2026-11-30: "Keep it until answered"): a part's ConfigMap is renamed
+        whatever its state (it is the part's record: only the current one has a Pod), and its name is the cluster's own,
+        kept through any restart of the platform. So an update sets the current part aside as …-before until its new
+        one has answered, and the older …-previous stays beside it until then: an update that fails keeps it to go back
+        to. Before it the part was …-previous at once, and the older one was deleted before the swap."""
+        return True
 
     def __init__(self, call: Callable, context: str, cluster: Cluster, settings: Settings, *, wsl: str = "",
                  where_data: str = ""):
@@ -852,11 +868,14 @@ class KubeRuntime(Runtime):
 
     def rename(self, container: str, new: str) -> None:
         """The part kept as …-previous, or named back, as Docker renames a container: its ConfigMap given the new name
-        (its Pod's manifest named so), the old one deleted. Its Service, Secret and policy stay the part's."""
-        a, was_prev = split(container)
-        b, to_prev = split(new)
-        if a != b or was_prev == to_prev:
-            raise Refusal(f"{container} is renamed to its own …-previous or back alone, not to {new}")
+        (its Pod's manifest named so), the old one deleted. Its Service, Secret and policy stay the part's. 0.3.5: kept
+        as …-before too, and named on from there to …-previous (keeps_before); never from …-previous to …-before."""
+        a, was_kept = split(container)
+        b, to_kept = split(new)
+        on = container.endswith(BEFORE) and new.endswith(SUFFIX)  # 0.3.5: its new one answered
+        if a != b or (was_kept == to_kept and not on):
+            raise Refusal(f"{container} is renamed to its own …-before or …-previous, on from …-before to …-previous, "
+                          f"or back alone, not to {new}")
         cm = self._part(container)
         if self._get("configmap", new) is not None:
             raise KubeFailed(f'configmaps "{new}" already exists')
@@ -874,11 +893,12 @@ class KubeRuntime(Runtime):
         of its current and previous ConfigMaps; and (0.3.1) the service's own NetworkPolicy with its last part: its
         network is said shared (the pods' range), so the base never drops it, and the policy is the service's alone."""
         name, previous = split(container)
-        other = name if previous else name + SUFFIX
+        # 0.3.5: the part's other ConfigMaps, …-before among them (an update's three: its new one, …-before, …-previous)
+        others = [n for n in (name, name + SUFFIX, name + BEFORE) if n != container]
         cm = self._get("configmap", container)
         sid = annotations(cm).get("liminal.service", "") if cm is not None and is_liminal(cm) else ""
         targets = [f"configmap/{container}"] + ([] if previous else [f"pod/{name}"])
-        if self._get("configmap", other) is None:
+        if all(self._get("configmap", other) is None for other in others):
             targets += [f"service/{name}", f"secret/{name}", f"networkpolicy/{name}"]
         self._delete(*targets)
         if sid and not any(annotations(x).get("liminal.service") == sid
