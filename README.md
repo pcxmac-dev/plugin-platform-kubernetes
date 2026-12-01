@@ -76,7 +76,12 @@ machine, then unpacks it inside the claim beside what the claim holds (`.liminal
 whole (tar ended well and the backup's last entry is there), and only then sets the old aside by renames, moves the
 new up and deletes the old last. A stream cut on its way, or a claim without room for both, leaves the claim as it
 was, in words. It needs room for both: where a claim cannot hold the backup beside what it holds now, the restore is
-refused and nothing is changed.
+refused and nothing is changed (the user, 2026-11-27: "refused, nothing changed"). The room on the claim's disk is read
+in the copy pod first (its image's `df -Pk /v`), and a backup whose files need more is refused before anything is
+unpacked, saying what its data needs, what is free and what more is needed; an image whose df does not answer is said
+(the room not known), and the unpack is tried: no room there ends it as it was. A restore that changed nothing says so
+to liminal-libs 1.111.0 (`containers.Unchanged`), whose Roll back… puts the backup back before it swaps the parts and
+then starts the service again as it was.
 
 ## A local cluster on this PC (none is installed by the plugin)
 

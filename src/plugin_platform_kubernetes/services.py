@@ -42,7 +42,14 @@ A backup and a restore are streams (0.3.4; the review of 2026-11-26, F5 and F6):
 the tar written to its file by kubectl itself and read back from its file by kubectl itself (`source`), never held in
 this process. A backup is kept only once it is whole (`whole_tar`: every entry's bytes there, the archive's end after
 the last), and a restore unpacks the backup beside what the volume holds, checks that it arrived whole, and only then
-sets the old aside, moves the new up and deletes the old last (RESTORE)."""
+sets the old aside, moves the new up and deletes the old last (RESTORE).
+
+A restore with no room for both copies is refused, nothing changed (the user's answer D of 2026-11-27, still 0.3.4):
+the room on the claim's disk is read in the copy pod (its image's `df -Pk /v`) before anything is unpacked, and a
+backup whose data needs more is refused with both numbers; where it cannot be read, that is said ("not known") and the
+unpack is tried. A restore that changed nothing of the volume (refused before RESTORE's swap, or before RESTORE ran)
+raises liminal-libs 1.111.0's containers.Unchanged, so that a Roll back… starts again what it stopped (the user:
+"Restore first, swap after"); a library before it is given KubeFailed, as before."""
 from __future__ import annotations
 
 import json
@@ -69,28 +76,31 @@ STREAM = "--request-timeout=0"
 READ_S, CHANGE_S, WAIT_S, BACKUP_S = 60.0, 300.0, 300, 3600.0
 COPY_S = int(BACKUP_S) + WAIT_S + 60  # a throwaway copy pod lives this long at most: longer than the step it serves
 BLOCK = 512  # a tar's block
+AS_IT_WAS = 3  # RESTORE's exit code when it refused before its swap: nothing of the volume changed
 STAGE = ".liminal-restore"  # where a backup is unpacked inside its volume, beside what the volume holds
 ASIDE = ".liminal-old"  # where what the volume held is set aside (renamed) while the backup is moved up
 # A restore, inside the throwaway pod, the tar on its standard input, the backup's last entry as $1. Nothing the volume
 # holds is touched before the backup is unpacked whole beside it (tar ended well, and its last entry is there: a stream
 # cut between two entries ends well too); then the old is set aside by renames, the new moved up, and the old deleted
 # last, so that the long delete comes after the data is in place. Every failure before the swap leaves the volume as it
-# was and says so; one inside it says where each half is. What a backup took along of an earlier restore's leftovers
-# (its staging folder, what it set aside) is dropped from it only after the look for its last entry, which may be one
-# of them: tar writes a folder in its own order.
+# was and says so (exit AS_IT_WAS); one inside it says where each half is. What a backup took along of an earlier
+# restore's leftovers (its staging folder, what it set aside) is dropped from it only after the look for its last entry,
+# which may be one of them: tar writes a folder in its own order.
 RESTORE = "\n".join((
     f"s=/v/{STAGE}",
     # a name of its own for what is set aside: one left by a restore that was cut is the volume's, set aside with the rest
     f'n=0; while [ -e "/v/{ASIDE}.$n" ] || [ -L "/v/{ASIDE}.$n" ]; do n=$((n+1)); done',
     f"o=/v/{ASIDE}.$n",
-    'fail() { rm -rf "$s"; echo "$1: the volume was left as it was" >&2; exit 1; }',
+    f'fail() {{ rm -rf "$s"; echo "$1: the volume was left as it was" >&2; exit {AS_IT_WAS}; }}',
     'rm -rf "$s" && mkdir "$s" || fail "its staging folder could not be made"',
     'tar -C "$s" -xf - || fail "the backup could not be unpacked beside what the volume holds (it was cut on its way, '
     'or there is no room for both)"',
     '[ -e "$s/$1" ] || [ -L "$s/$1" ] || fail "the backup did not arrive whole (its last entry is missing)"',
     f'rm -rf "$s/{STAGE}" "$s"/{ASIDE}.*',
     'chmod u+rwx "$s" && mkdir "$o" || fail "its folders could not be made ready for the swap"',
-    'back() { find "$o" -mindepth 1 -maxdepth 1 -exec mv {} /v/ \\; ; rmdir "$o"; fail "$1"; }',
+    # as it was only once all it set aside is back (0.3.4, answer D: a Roll back… then starts the service on it again)
+    'back() { find "$o" -mindepth 1 -maxdepth 1 -exec mv {} /v/ \\; ; rmdir "$o" || { echo "$1, and not all of it could '
+    'be put back: what was not is in $o, and the backup is whole in $s" >&2; exit 1; }; fail "$1"; }',
     f'find /v -mindepth 1 -maxdepth 1 ! -name {STAGE} ! -name "{ASIDE}.$n" -exec mv {{}} "$o"/ \\;',
     f'[ -z "$(find /v -mindepth 1 -maxdepth 1 ! -name {STAGE} ! -name "{ASIDE}.$n" | head -n 1)" ] || '
     'back "what the volume holds could not be set aside"',
@@ -179,13 +189,21 @@ def is_here(server: str) -> bool:
     return h in LOOPBACK or h.startswith("127.")
 
 
-def whole_tar(path, opener=open) -> tuple[int, str]:
+class Seen(tuple):
+    """What `whole_tar` read of a tar: (its size, its last entry's name), and beside them `holds`, the bytes its files
+    hold (what unpacking it needs, before what a filesystem adds; the room a restore looks for)."""
+
+    holds: int = 0
+
+
+def whole_tar(path, opener=open) -> Seen:
     """A tar file as it sits on this machine, read at its headers alone (never an entry's bytes; one header kept at a
     time, whatever the archive's length): (its size, its last entry's name) once it is whole: every entry's bytes are
     there, and after the last entry come the two empty blocks that end an archive. KubeFailed, in words, for one that
     is cut short, empty or no tar: a backup that is not whole is never kept, and never put back (0.3.4). The name is
     "" when the last entry's cannot be said on a command line as it is (bytes that are no UTF-8, a line break): the
-    entry before it then. `opener(path, "rb")`: `open` unless given (a test counts what is read)."""
+    entry before it then. `opener(path, "rb")`: `open` unless given (a test counts what is read). Its `holds`: the
+    bytes its files hold (answer D: the room its restore needs beside what the volume holds)."""
     p = Path(path)
     try:
         size = p.stat().st_size
@@ -193,7 +211,7 @@ def whole_tar(path, opener=open) -> tuple[int, str]:
         raise KubeFailed(f"{p.name} is not there") from None
     if size < 2 * BLOCK or size % BLOCK:
         raise KubeFailed(f"{p.name} is not a whole tar ({size:,} bytes): it was cut short")
-    last = ""
+    last, holds = "", 0
     try:
         with opener(p, "rb") as raw:
             with tarfile.open(fileobj=raw, mode="r:") as tar:
@@ -202,6 +220,8 @@ def whole_tar(path, opener=open) -> tuple[int, str]:
                     if member is None:
                         break
                     tar.members.clear()  # nothing kept of what was read
+                    if member.isfile():
+                        holds += max(0, int(member.size))
                     name = str(member.name)
                     try:
                         name.encode("utf-8")
@@ -217,7 +237,26 @@ def whole_tar(path, opener=open) -> tuple[int, str]:
         raise KubeFailed(f"{p.name} is not a whole tar ({e}): it was cut short, or is no tar") from None
     if len(tail) < 2 * BLOCK or tail.strip(b"\0"):
         raise KubeFailed(f"{p.name} is not a whole tar: it ends after an entry, without the end of an archive (cut short)")
-    return size, last
+    seen = Seen((size, last))
+    seen.holds = holds
+    return seen
+
+
+def unchanged(words: str) -> Exception:
+    """A restore refused, or failed, with nothing of the volume changed: liminal-libs 1.111.0's containers.Unchanged, so
+    that a Roll back… starts again what it stopped; KubeFailed on a library before it, as before."""
+    kind = getattr(C, "Unchanged", None)
+    return kind(words) if kind is not None else KubeFailed(words)
+
+
+def room_in(df: str) -> int | None:
+    """The bytes free on the disk `df -Pk` describes (its last line's fourth column, in KiB); None when it is no such
+    answer."""
+    rows = [r.split() for r in str(df or "").splitlines() if r.strip()]
+    try:
+        return int(rows[-1][-3]) * 1024 if len(rows) >= 2 and len(rows[-1]) >= 6 else None
+    except (ValueError, IndexError):
+        return None
 
 
 def others_in(items: list) -> list[str]:
@@ -894,7 +933,7 @@ class KubeRuntime(Runtime):
             self._with_copy(volume, pinned, True, lambda pod: self.run(
                 "exec", pod, "--", "tar", "-C", "/v", "-cf", "-", ".", request=STREAM, timeout=BACKUP_S, binary=True,
                 out=str(into)))
-            size, _ = whole_tar(into)
+            size = whole_tar(into)[0]
         except Exception:
             try:
                 Path(into).unlink()
@@ -909,14 +948,54 @@ class KubeRuntime(Runtime):
         read by kubectl itself from its file (it was read whole into this process, and held again by its pipe); its
         stream carries no request timeout and has BACKUP_S as its process's; and the volume is no longer emptied
         first: RESTORE unpacks the backup beside what the volume holds and swaps only once it is whole there. The
-        volume's own folder keeps its mode and owner: its entries are what is put back."""
-        size, last = whole_tar(source)
-        code, _, said = self._with_copy(volume, pinned, False, lambda pod: self.run(
-            "exec", "-i", pod, "--", "sh", "-c", RESTORE, "sh", last, request=STREAM, timeout=BACKUP_S,
-            source=str(source), check=False))
+        volume's own folder keeps its mode and owner: its entries are what is put back.
+
+        Answer D (the user, 2026-11-27, of a restore with no room for both copies: "refused, nothing changed"): the
+        room on the claim's disk is read in the copy pod first (`df -Pk /v`), and a backup whose files need more is
+        refused, nothing unpacked, with both numbers and what more is needed; one that cannot be read is said (not
+        known) and the unpack tried: no room there ends it as it was. Whatever fails before RESTORE's swap (the copy
+        pod, the room, the unpack, the backup not arriving whole) raises `unchanged`."""
+        try:
+            seen = whole_tar(source)
+        except KubeFailed as e:
+            raise unchanged(str(e)) from None  # refused before the cluster is asked anything
+        size, last = seen
+        began: list[bool] = []
+        short: list[int] = []  # the room read, where it is less than the backup's data needs
+
+        def put_back(pod: str):
+            try:
+                code, out, _ = self.run("exec", pod, "--", "df", "-Pk", "/v", timeout=READ_S, check=False)
+                room = room_in(out) if code == 0 else None
+            except Exception:  # noqa: BLE001 - not read: not known
+                room = None
+            if room is None:
+                line(f"{volume}: the room on the disk that holds it could not be read (its image's df did not say): not "
+                     f"known; its backup ({seen.holds:,} bytes of data) is unpacked all the same, and the volume is left "
+                     "as it was if there is no room for both")
+            elif room < seen.holds:
+                short.append(room)
+                return None  # refused below, nothing unpacked; its copy pod is deleted first
+            began.append(True)
+            return self.run("exec", "-i", pod, "--", "sh", "-c", RESTORE, "sh", last, request=STREAM,
+                            timeout=BACKUP_S, source=str(source), check=False)
+
+        try:
+            got = self._with_copy(volume, pinned, False, put_back)
+        except Exception as e:
+            if began:
+                raise
+            raise unchanged(f"{e}: nothing of {volume} is changed") from None  # its copy pod never came to it
+        if short:
+            raise unchanged(f"there is no room for {volume}'s backup beside what it holds: its data needs "
+                            f"{seen.holds:,} bytes and {short[0]:,} are free on the disk that holds it "
+                            f"({seen.holds - short[0]:,} more are needed): nothing of {volume} is changed. Make room "
+                            "there, then ask again")
+        code, _, said = got
         words = [w.strip()[:300] for w in str(said or "").splitlines() if w.strip()]
         if code != 0:  # tar's own reason, then what the script said of the volume
-            raise KubeFailed("; ".join(words[-2:]) if words else f"the restore of {volume} failed ({code})")
+            why = "; ".join(words[-2:]) if words else f"the restore of {volume} failed ({code})"
+            raise unchanged(why) if code == AS_IT_WAS else KubeFailed(why)
         for w in words:  # what its pod said while it ended well: what is left of the old, if anything
             line(w)
         return size

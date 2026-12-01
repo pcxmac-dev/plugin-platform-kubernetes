@@ -20,6 +20,7 @@ from kubefake import FakeKube, kind_node, tar_of
 from liminal_libs.apps import App, asking
 from liminal_libs.apps.asking import AskRefused
 from liminal_libs.instances import Refusal, Store
+from liminal_libs.machines import containers as C
 from liminal_libs.machines import standins
 from liminal_libs.machines.containers import ServiceSpec
 from liminal_libs.machines.standins import ServiceOwner, StandInNetworkHost, StandInWsl
@@ -38,6 +39,9 @@ NEVER = ("hostPath", "hostNetwork", "hostPID", "hostIPC", "privileged", "hostPor
          "serviceAccountName", "Deployment", "\"Always\"", "OnFailure")
 CTRL = "liminal-jenkins-ci-controller"
 HOME = "liminal-jenkins-ci-home"
+# liminal-libs 1.111.0: a Roll back… puts the backup back before its swap, and starts again what it stopped where the
+# restore says it changed nothing (containers.Unchanged); a runtime that keeps no …-before says so in its fit ("undo")
+RESTORES_FIRST = hasattr(C, "Unchanged")
 
 
 class Frame(App):
@@ -163,7 +167,8 @@ def test_k3s_inside_liminal_ubuntu_is_its_target(world):
     assert "Liminal-Ubuntu's virtual disk" in t["where_data"] and "local-path" in t["where_data"]
     fit = t["fit"]
     assert fit["takes"] == "" and fit["parts"]["ports"]["fit"] == "exact"
-    assert {k for k, a in fit["parts"].items() if a["fit"] == "differs"} == {"pull", "network"}
+    assert {k for k, a in fit["parts"].items() if a["fit"] == "differs"} == {"pull", "network"} | (
+        {"undo"} if RESTORES_FIRST else set())
     assert "restartPolicy Never" in fit["parts"]["lifecycle"]["words"]  # decision 6: nothing restarts it
     assert "20Gi" in fit["parts"]["volumes"]["words"] and "local-path" in fit["parts"]["volumes"]["words"]
 
@@ -754,7 +759,9 @@ def test_a_backup_and_a_restore_are_streams_under_their_own_timeout(world):
     asked = len(world.fake.calls)
     _, end = world.carry("rollback", options={"choice": "backup"})
     assert end["ok"], end
-    [put] = execs(world, asked)
+    [room, put] = execs(world, asked)  # answer D: the room on the claim's disk read first, in the same copy pod
+    assert room["args"][1:] == [HOME + "-copy", "--", "df", "-Pk", "/v"]
+    assert request_timeouts(room) == ["--request-timeout=15s"]  # a read's
     assert request_timeouts(put) == ["--request-timeout=0"] and put["timeout"] == S.BACKUP_S
     assert put["stdin"] is None and put["source"] == str(backup)  # read from its file by kubectl itself
     assert put["args"][1:] == ["-i", HOME + "-copy", "--", "sh", "-c", S.RESTORE, "sh", "./config.xml"]
@@ -786,32 +793,89 @@ def test_a_backup_that_is_not_whole_on_this_machine_is_never_put_back(world):
     backup.write_bytes(backup.read_bytes()[:A_ENDS])  # cut between its two entries since it was made
     world.fake.files[HOME] = dict(SINCE)
     asked = len(world.fake.calls)
-    _, end = world.carry("rollback", options={"choice": "backup"})
-    assert end["ok"] is False and end["answer"]["said"] == (
-        "home.tar is not a whole tar: it ends after an entry, without the end of an archive (cut short)")
+    if RESTORES_FIRST:  # the library looks for the newest whole backup itself, as the Roll back… is planned
+        with pytest.raises(Refusal, match="jenkins/ci has no backup that is whole for every one of its volumes"):
+            world.carry("rollback", options={"choice": "backup"})
+    else:
+        _, end = world.carry("rollback", options={"choice": "backup"})
+        assert end["ok"] is False and end["answer"]["said"] == (
+            "home.tar is not a whole tar: it ends after an entry, without the end of an archive (cut short)")
     assert world.fake.files[HOME] == SINCE
     # refused before the cluster is asked anything for it: no copy pod, no exec
     assert execs(world, asked) == [] and not any((HOME + "-copy").encode() in (c["stdin"] or b"")
                                                  for c in world.fake.calls[asked:])
 
 
-@pytest.mark.parametrize("cut, room, said", (
-    (A_ENDS + 512, None, "tar: Unexpected EOF in archive; the backup could not be unpacked beside what the volume holds "
-                         "(it was cut on its way, or there is no room for both): the volume was left as it was"),
-    (A_ENDS, None, "the backup did not arrive whole (its last entry is missing): the volume was left as it was"),
-    (None, 500, "tar: ./config.xml: Cannot write: No space left on device; the backup could not be unpacked beside what "
-                "the volume holds (it was cut on its way, or there is no room for both): the volume was left as it was")))
-def test_a_restore_that_does_not_arrive_whole_or_finds_no_room_leaves_the_volume_as_it_was(world, cut, room, said):
+NO_ROOM = ("tar: ./config.xml: Cannot write: No space left on device; the backup could not be unpacked beside what "
+           "the volume holds (it was cut on its way, or there is no room for both): the volume was left as it was")
+
+
+@pytest.mark.parametrize("cut, room, df, said", (
+    (A_ENDS + 512, None, True, "tar: Unexpected EOF in archive; the backup could not be unpacked beside what the volume "
+                               "holds (it was cut on its way, or there is no room for both): the volume was left as it was"),
+    (A_ENDS, None, True, "the backup did not arrive whole (its last entry is missing): the volume was left as it was"),
+    # answer D: the room read first, and refused with both numbers before anything is unpacked
+    (None, 500, True, f"there is no room for {HOME}'s backup beside what it holds: its data needs 806 bytes and 0 are "
+                      f"free on the disk that holds it (806 more are needed): nothing of {HOME} is changed. Make room "
+                      "there, then ask again"),
+    (None, 500, False, NO_ROOM)))  # an image without df: not known, said; the unpack tried, and no room there ends it
+def test_a_restore_that_does_not_arrive_whole_or_finds_no_room_leaves_the_volume_as_it_was(world, cut, room, df, said):
     """F5: the volume was emptied first, so a stream cut on its way (inside an entry: tar fails; between two: tar ends
     well on half a backup) or a volume without room left it empty or half filled. The backup on this machine is whole
-    in each case: what fails is its way there."""
+    in each case: what fails is its way there. The user, 2026-11-27, of a restore with no room for both copies:
+    "refused, nothing changed"; and of a Roll back…: "Restore first, swap after": on liminal-libs 1.111.0 the restore
+    comes before the swap, says it changed nothing (containers.Unchanged), and the service is started again as it was."""
     backup = updated(world)
     world.fake.files[HOME] = dict(SINCE)
-    world.fake.cut, world.fake.room = cut, room
+    world.fake.cut, world.fake.room, world.fake.df = cut, room, df
+    asked = len(world.fake.calls)
     _, end = world.carry("rollback", options={"choice": "backup"})
     assert end["ok"] is False and end["answer"]["said"] == said
     assert world.fake.files[HOME] == SINCE and world.fake.pod(HOME + "-copy") is None
     assert S.whole_tar(backup)[1] == "./config.xml"  # the backup itself is whole, and still there
+    unpacked = [c for c in execs(world, asked) if "-i" in c["args"]]
+    assert len(unpacked) == (0 if said.startswith("there is no room") else 1)  # refused for room: nothing sent
+    assert any("could not be read (its image's df did not say): not known" in w for w in end["lines"]) is (not df)
+    if RESTORES_FIRST:  # as it was: its controller started again on the version it ran, its previous kept
+        assert world.fake.pod(CTRL)["spec"]["containers"][0]["image"].endswith(NEWER)
+        assert world.fake.part(CTRL + "-previous") is not None
+        assert any(w.startswith(f"{CTRL} started again: nothing of jenkins/ci was changed") for w in end["lines"])
+
+
+def test_a_restore_whose_copy_pod_never_comes_changes_nothing(world):
+    """Answer D: a copy pod that never became ready touched nothing of the claim: said so."""
+    updated(world)
+    world.fake.files[HOME] = dict(SINCE)
+    world.fake.fail["wait"] = f"error: timed out waiting for the condition on pods/{HOME}-copy"  # the rollback's first
+    _, end = world.carry("rollback", options={"choice": "backup"})
+    said = end["answer"]["said"]
+    assert end["ok"] is False and said.endswith(f": nothing of {HOME} is changed") and "timed out" in said
+    assert world.fake.files[HOME] == SINCE and world.fake.pod(HOME + "-copy") is None
+    if RESTORES_FIRST:
+        assert world.fake.pod(CTRL)["spec"]["containers"][0]["image"].endswith(NEWER)
+
+
+def test_a_restore_of_a_tar_that_is_not_whole_asks_the_cluster_nothing(world, tmp_path):
+    """Its own look comes before the cluster is asked anything (a backup cut since the Roll back… looked): it changed
+    nothing, and says so."""
+    world.grant()
+    world.carry("install", spec(), target="default")
+    rt = world.k8s.runtime_of(world.k8s.target("default"))
+    cut = tmp_path / "home.tar"
+    cut.write_bytes(tar_of(FILES)[:A_ENDS])
+    asked = len(world.fake.calls)
+    with pytest.raises(Exception, match="home.tar is not a whole tar") as refused:
+        rt.restore(HOME, "docker.io/jenkins/jenkins@" + DIG, cut, lambda w: None, lambda: False)
+    assert isinstance(refused.value, getattr(C, "Unchanged", S.KubeFailed)) and world.fake.calls[asked:] == []
+
+
+def test_the_room_is_read_from_df_in_kib():
+    """Answer D: `df -Pk`'s Available column, in KiB; None for what is no such answer."""
+    df = ("Filesystem     1024-blocks  Used Available Capacity Mounted on\n"
+          "/dev/sdb          20971520    16      1024       1% /v\n")
+    assert S.room_in(df) == 1024 * 1024
+    assert S.room_in("") is None and S.room_in("df: /v: No such file or directory\n") is None
+    assert S.room_in("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sdb a b c 1% /v\n") is None
 
 
 def test_a_backup_that_took_an_earlier_restores_leftovers_along_is_put_back_without_them(world):
@@ -829,7 +893,7 @@ def test_a_backup_that_took_an_earlier_restores_leftovers_along_is_put_back_with
     asked = len(world.fake.calls)
     _, end = world.carry("rollback", options={"choice": "backup"})
     assert end["ok"], end
-    [put] = execs(world, asked)
+    [_, put] = execs(world, asked)  # the room, then the restore
     assert put["args"][-1] == "./.liminal-old.0/was.xml"  # the last entry named to the script: one of the leftovers
     assert world.fake.files[HOME] == {"config.xml": b"<old/>"}
 
@@ -842,14 +906,15 @@ def test_the_restore_script_touches_nothing_of_the_volume_before_the_backup_is_w
         "s=/v/.liminal-restore",
         'n=0; while [ -e "/v/.liminal-old.$n" ] || [ -L "/v/.liminal-old.$n" ]; do n=$((n+1)); done',
         "o=/v/.liminal-old.$n",
-        'fail() { rm -rf "$s"; echo "$1: the volume was left as it was" >&2; exit 1; }',
+        'fail() { rm -rf "$s"; echo "$1: the volume was left as it was" >&2; exit 3; }',
         'rm -rf "$s" && mkdir "$s" || fail "its staging folder could not be made"',
         'tar -C "$s" -xf - || fail "the backup could not be unpacked beside what the volume holds (it was cut on its way, '
         'or there is no room for both)"',
         '[ -e "$s/$1" ] || [ -L "$s/$1" ] || fail "the backup did not arrive whole (its last entry is missing)"',
         'rm -rf "$s/.liminal-restore" "$s"/.liminal-old.*',
         'chmod u+rwx "$s" && mkdir "$o" || fail "its folders could not be made ready for the swap"',
-        'back() { find "$o" -mindepth 1 -maxdepth 1 -exec mv {} /v/ \\; ; rmdir "$o"; fail "$1"; }',
+        'back() { find "$o" -mindepth 1 -maxdepth 1 -exec mv {} /v/ \\; ; rmdir "$o" || { echo "$1, and not all of it '
+        'could be put back: what was not is in $o, and the backup is whole in $s" >&2; exit 1; }; fail "$1"; }',
         'find /v -mindepth 1 -maxdepth 1 ! -name .liminal-restore ! -name ".liminal-old.$n" -exec mv {} "$o"/ \\;',
         '[ -z "$(find /v -mindepth 1 -maxdepth 1 ! -name .liminal-restore ! -name ".liminal-old.$n" | head -n 1)" ] || '
         'back "what the volume holds could not be set aside"',
@@ -867,6 +932,10 @@ def test_the_restore_script_touches_nothing_of_the_volume_before_the_backup_is_w
         if not line.startswith("back()"):
             assert " mv " not in line and all(x.startswith('"$s') for x in line.split("rm -rf ")[1:]), line
     assert all("the volume was left as it was" not in line for line in lines[at[2] + 2:])  # never said once the swap began
+    # 0.3.4, answer D: exit 3 (AS_IT_WAS) is fail()'s alone, and set aside, said so only once all of it is back
+    assert S.AS_IT_WAS == 3 and [line for line in lines if "exit 3" in line] == [lines[3]]
+    back = next(line for line in lines if line.startswith("back()"))
+    assert back.index('rmdir "$o" || {') < back.index("exit 1") < back.index('fail "$1"')
 
 
 class Counting:
@@ -901,6 +970,7 @@ def test_a_tar_is_found_whole_from_its_headers_alone(tmp_path, monkeypatch):
         opened.append(Counting(path, mode))
         return opened[-1]
     assert S.whole_tar(whole, opener) == (len(raw), "./c.txt") == S.whole_tar(whole)
+    assert S.whole_tar(whole).holds == sum(map(len, big.values()))  # answer D: what its files need unpacked
     assert opened[0].read_bytes < 8192 < (4 << 20) < len(raw)  # three headers and the archive's end: never an entry's bytes
     walked, real = [], tarfile.open
     monkeypatch.setattr(tarfile, "open", lambda *a, **k: walked.append(real(*a, **k)) or walked[-1])

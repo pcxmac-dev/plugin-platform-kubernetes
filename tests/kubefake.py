@@ -7,9 +7,11 @@ its files kept as {path: bytes}; a seed pod runs its script's lines, a copy pod 
 the plugin's restore script (0.3.4: `exec -i ... sh -c RESTORE sh LAST`, the tar read from the file named as its
 standard input, never handed over as bytes), as that script was seen to run with a real sh, tar and find: the backup
 unpacked beside what the claim holds; cut on its way (`cut`: only that many bytes arrive) or without room for both
-(`room`), the claim is as it was; whole, it replaces what the claim held. `cut_backup`: a backup's stream ends after
-that many bytes, kubectl ending well all the same. Every command is kept with its standard input, the file named as
-its standard input and its process's timeout (`calls`). Nothing runs: no process, no network."""
+(`room`), the claim is as it was (exit 3, AS_IT_WAS); whole, it replaces what the claim held. A copy pod's `df -Pk /v`
+says the room left under `room` (any: 20 GiB), or fails where `df` is False (an image without df). `cut_backup`: a
+backup's stream ends after that many bytes, kubectl ending well all the same. Every command is kept with its standard
+input, the file named as its standard input and its process's timeout (`calls`). Nothing runs: no process, no
+network."""
 from __future__ import annotations
 
 import copy
@@ -19,7 +21,7 @@ import re
 import shlex
 import tarfile
 
-from plugin_platform_kubernetes.services import RESTORE
+from plugin_platform_kubernetes.services import AS_IT_WAS, RESTORE
 
 LEFT = ": the volume was left as it was"  # how the restore script ends every refusal made before its swap
 KINDS = {"pods": "Pod", "pod": "Pod", "persistentvolumeclaims": "PersistentVolumeClaim",
@@ -93,6 +95,7 @@ class FakeKube:
         self.files: dict[str, dict[str, bytes]] = {}  # a claim's files
         self.cut: int | None = None  # a restore's stream ends after this many bytes (the connection lost on its way)
         self.room: int | None = None  # the bytes a claim holds at most (None: any)
+        self.df = True  # a copy pod's image has df (False: it has none, and the room is not known)
         self.cut_backup: int | None = None  # a backup's stream ends after this many bytes, kubectl ending well
         self._source: str | None = None
         self.crash: set[str] = set()
@@ -323,6 +326,14 @@ class FakeKube:
                 return 1, "", f"cat: {command[1]}: No such file or directory"
             return 0, self.files[claim][rel], ""
         claim = self._mounts(spec)[0][0]
+        if command == ["df", "-Pk", "/v"]:
+            if not self.df:
+                return 1, "", ('error: Internal error occurred: error executing command in container: exec: "df": '
+                               "executable file not found in $PATH")
+            used = sum(map(len, self.files[claim].values()))
+            left = max(0, (20 << 30 if self.room is None else self.room) - used) // 1024
+            return 0, ("Filesystem     1024-blocks  Used Available Capacity Mounted on\n"
+                       f"/dev/sdb          20971520 {used // 1024:>5} {left:>9}       1% /v\n"), ""
         if command[:3] == ["tar", "-C", "/v"]:
             raw = tar_of(self.files[claim])
             return 0, raw if self.cut_backup is None else raw[:self.cut_backup], ""
@@ -336,12 +347,12 @@ class FakeKube:
             try:
                 staged = untar(raw)
             except tarfile.TarError:
-                return 1, "", "tar: Unexpected EOF in archive\n" + beside
+                return AS_IT_WAS, "", "tar: Unexpected EOF in archive\n" + beside
             if self.room is not None and sum(map(len, held.values())) + sum(map(len, staged.values())) > self.room:
-                return 1, "", "tar: ./config.xml: Cannot write: No space left on device\n" + beside
+                return AS_IT_WAS, "", "tar: ./config.xml: Cannot write: No space left on device\n" + beside
             last = command[4]
             if last and last.removeprefix("./") not in staged:
-                return 1, "", "the backup did not arrive whole (its last entry is missing)" + LEFT
+                return AS_IT_WAS, "", "the backup did not arrive whole (its last entry is missing)" + LEFT
             # then, as the script: what the backup took along of an earlier restore's leftovers is not put back
             self.files[claim] = {k: v for k, v in staged.items()
                                  if not k.startswith((".liminal-restore/", ".liminal-old."))}

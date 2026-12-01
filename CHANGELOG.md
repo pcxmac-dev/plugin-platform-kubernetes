@@ -28,9 +28,23 @@ Three findings of the review of 2026-11-26 (item 14), each P2. No new requiremen
   backup. `backup` now checks it (`whole_tar`: every entry's bytes there, the archive's end after the last); one that
   is not whole is deleted and the update stops, in words, before anything of the service is touched.
 
+- Then the user's answers of 2026-11-27 (the review's second pass, 2026-11-30). **A restore with no room for both
+  copies is refused, nothing changed** (answer D): the room on the claim's disk is read in the copy pod before anything
+  is unpacked (its image's `df -Pk /v`, read as KiB: `room_in`), and a backup whose files need more (`whole_tar`'s
+  `holds`, counted from its headers) is refused with what its data needs, what is free and what more is needed; where
+  df does not answer, the room is said not known and the unpack tried. **A restore that changed nothing says so**
+  (answer 6, "Restore first, swap after", in liminal-libs 1.111.0): RESTORE's refusals before its swap exit 3
+  (`AS_IT_WAS`), and those, the room's refusal, a tar not whole on this machine and a copy pod that never came raise
+  `containers.Unchanged` (KubeFailed on a library before it), so that the Roll back… starts the service again as it
+  was; RESTORE's `back()` says the volume was left as it was only once everything it set aside is back (else where it
+  is, and that the backup is whole in its staging folder). On 1.111.0 a backup that is not whole is refused by the
+  library itself as the Roll back… is planned, and the fit says "undo: differs" (a cluster's runtime keeps no
+  …-before).
+
 Not this plugin's to change, said to the library: `hosted_logs` is still declared a read in `ContainerHost`; a
 failed backup leaves its dated folder, which a later rollback takes for the latest; a rollback names the previous part
-back before it puts the data back, so one whose restore fails cannot be asked again.
+back before it puts the data back, so one whose restore fails cannot be asked again. (Each is done in liminal-libs
+1.111.0.)
 
 Tests: a log refused to another plugin and to no one with nothing asked of kubectl, read for the page; no hook left
 undeclared; a backup's and a restore's commands (no request timeout but 0, the process's hour, the file named and no
@@ -42,7 +56,11 @@ headers alone (what is read is counted, nothing of it kept), each way of being c
 a file to the command and closing it. Each part taken out once fails one of them (24 of 24). The script itself was run
 by hand with sh and with dash, GNU tar and find, over scratch folders (no test starts a process): a whole backup, each
 cut, what a cut restore left behind, in the claim and in a backup (its last entry too). Not tried: busybox's tar and
-find, a cluster.
+find, a cluster. The second pass: a restore without room refused with both numbers and nothing sent, the room not
+known said, a copy pod that never came, a tar not whole on this machine refused with the cluster asked nothing, the
+service started again on liminal-libs 1.111.0, df read in KiB, the script's exit 3 and its `back()`; on liminal-libs
+1.110.1 and 1.111.0 alike. Each part taken out once fails one of them (10 of 10). The new script lines were not run by
+hand.
 
 ## 0.3.3 (2026-11-25)
 
