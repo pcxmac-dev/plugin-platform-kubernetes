@@ -81,7 +81,10 @@ in the copy pod first (its image's `df -Pk /v`), and a backup whose files need m
 unpacked, saying what its data needs, what is free and what more is needed; an image whose df does not answer is said
 (the room not known), and the unpack is tried: no room there ends it as it was. A restore that changed nothing says so
 to liminal-libs 1.111.0 (`containers.Unchanged`), whose Roll back… puts the backup back before it swaps the parts and
-then starts the service again as it was.
+then starts the service again as it was. Each part's ConfigMap names the backup its update made (`liminal.backup`, an
+annotation as every label of Liminal's, carried by a rename), read back as its row's `backup`: liminal-libs 1.111.0
+puts back exactly that one (the user, 2026-11-30: "Label with its backup"), never a newer whole backup a later update
+made before it failed.
 
 ## A local cluster on this PC (none is installed by the plugin)
 

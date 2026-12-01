@@ -42,6 +42,9 @@ HOME = "liminal-jenkins-ci-home"
 # liminal-libs 1.111.0: a Roll back… puts the backup back before its swap, and starts again what it stopped where the
 # restore says it changed nothing (containers.Unchanged); a runtime that keeps no …-before says so in its fit ("undo")
 RESTORES_FIRST = hasattr(C, "Unchanged")
+# liminal-libs 1.111.0 (the user, 2026-11-30: "Label with its backup"): a part names the backup its update made, and a
+# Roll back… puts back that one (it took the newest whole backup until then)
+LABELLED = hasattr(C, "BACKUP_LABEL")
 
 
 class Frame(App):
@@ -793,8 +796,10 @@ def test_a_backup_that_is_not_whole_on_this_machine_is_never_put_back(world):
     backup.write_bytes(backup.read_bytes()[:A_ENDS])  # cut between its two entries since it was made
     world.fake.files[HOME] = dict(SINCE)
     asked = len(world.fake.calls)
-    if RESTORES_FIRST:  # the library looks for the newest whole backup itself, as the Roll back… is planned
-        with pytest.raises(Refusal, match="jenkins/ci has no backup that is whole for every one of its volumes"):
+    if RESTORES_FIRST:  # the library looks at the backup itself, whole or not, as the Roll back… is planned
+        with pytest.raises(Refusal, match=(f"the backup {backup.parent.name} that jenkins/ci's last update made is not "
+                                           "whole for every one of its volumes") if LABELLED else
+                           "jenkins/ci has no backup that is whole for every one of its volumes"):
             world.carry("rollback", options={"choice": "backup"})
     else:
         _, end = world.carry("rollback", options={"choice": "backup"})
@@ -804,6 +809,42 @@ def test_a_backup_that_is_not_whole_on_this_machine_is_never_put_back(world):
     # refused before the cluster is asked anything for it: no copy pod, no exec
     assert execs(world, asked) == [] and not any((HOME + "-copy").encode() in (c["stdin"] or b"")
                                                  for c in world.fake.calls[asked:])
+
+
+THIRD = "sha256:" + "c" * 64
+
+
+@pytest.mark.skipif(not LABELLED, reason="liminal-libs before 1.111.0 puts back the newest whole backup")
+def test_a_rollback_after_updates_that_failed_puts_back_the_backup_of_the_update_it_undoes(world, monkeypatch):
+    """The order the user asked about, on a cluster: the update a Roll back… undoes made a backup (FILES), and the
+    version it put in wrote SINCE. Two later updates each made another whole backup (SINCE) and then replaced nothing:
+    the step after their backups failed. The part's ConfigMap names its own update's backup (its annotation, read back
+    as its row's "backup", kept through the rename to …-previous and back); pruning keeps that one besides the two
+    newest, and the Roll back… puts it back, never a newer whole one."""
+    backup = updated(world)
+    first, folder = backup.parent.name, backup.parent.parent
+    assert S.annotations(world.fake.part(CTRL))["liminal.backup"] == first
+    rt = world.k8s.runtime_of(world.k8s.target("default"))
+    assert rt.state(CTRL)["backup"] == first and rt.state(CTRL + "-previous")["backup"] == ""  # an install: none
+    world.fake.files[HOME] = dict(SINCE)
+    third = newer()
+    third["parts"][0]["image"]["digest"] = THIRD
+
+    def fails(self, pin, line, cancelled):  # the step after the backup, by its order
+        raise S.KubeFailed("the cluster did not answer")
+    monkeypatch.setattr(S.KubeRuntime, "pull", fails)
+    for _ in range(2):
+        _, end = world.carry("update", third)
+        assert end["ok"] is False and "the cluster did not answer" in end["answer"]["said"]
+    monkeypatch.undo()
+    later = sorted(d.name for d in folder.iterdir() if d.name != first)
+    assert len(later) == 2 and all(C.looks_whole(folder / n / "home.tar") for n in later) and first < later[0]
+    assert (folder / first).is_dir() and rt.state(CTRL)["backup"] == first
+    plan, end = world.carry("rollback", options={"choice": "backup"})
+    assert first in plan["words"] and not any(n in plan["words"] for n in later)
+    assert end["ok"], end
+    assert world.fake.files[HOME] == FILES  # the data from before the update it undid, not SINCE
+    assert world.fake.pod(CTRL)["spec"]["containers"][0]["image"].endswith(DIG)
 
 
 NO_ROOM = ("tar: ./config.xml: Cannot write: No space left on device; the backup could not be unpacked beside what "

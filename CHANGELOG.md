@@ -41,6 +41,13 @@ Three findings of the review of 2026-11-26 (item 14), each P2. No new requiremen
   library itself as the Roll back… is planned, and the fit says "undo: differs" (a cluster's runtime keeps no
   …-before).
 
+- And the user's answer of 2026-11-30 ("Label with its backup"): **a part's row reads the backup its update made**
+  (`_row`'s `backup`, from its ConfigMap's `liminal.backup` annotation, which `labelled` writes as every label and
+  `rename` carries), so that liminal-libs 1.111.0's Roll back… puts back exactly the backup the update it undoes made,
+  and its pruning keeps that one. Before it, a later update that made another whole backup and then failed left that
+  newer one to be put back: the data as the version being left wrote it. On a library before 1.111.0 nothing is
+  labelled, and the row says "".
+
 Not this plugin's to change, said to the library: `hosted_logs` is still declared a read in `ContainerHost`; a
 failed backup leaves its dated folder, which a later rollback takes for the latest; a rollback names the previous part
 back before it puts the data back, so one whose restore fails cannot be asked again. (Each is done in liminal-libs
@@ -60,7 +67,8 @@ find, a cluster. The second pass: a restore without room refused with both numbe
 known said, a copy pod that never came, a tar not whole on this machine refused with the cluster asked nothing, the
 service started again on liminal-libs 1.111.0, df read in KiB, the script's exit 3 and its `back()`; on liminal-libs
 1.110.1 and 1.111.0 alike. Each part taken out once fails one of them (10 of 10). The new script lines were not run by
-hand.
+hand. The label (2026-11-30): two updates that failed after their whole backups, the backup of the update undone kept
+and put back, never a newer one (taken out, the row's `backup` fails it).
 
 ## 0.3.3 (2026-11-25)
 

@@ -509,7 +509,10 @@ class KubeRuntime(Runtime):
         _, previous = split(name)
         return {"name": ann.get("liminal.part", ""), "container": name, "role": "previous" if previous else "current",
                 "state": state, "exit": exit_, "health": health, "image": image.split("@", 1)[0],
-                "digest": image.split("@", 1)[1] if "@" in image else "", "since": since}
+                "digest": image.split("@", 1)[1] if "@" in image else "", "since": since,
+                # liminal-libs 1.111.0 (the user, 2026-11-30: "Label with its backup"): the backup its update made, an
+                # annotation as every label (containers.BACKUP_LABEL), carried by rename: what a Roll back… puts back
+                "backup": ann.get("liminal.backup", "")}
 
     def hosted(self) -> list[dict]:
         by: dict[str, dict] = {}
