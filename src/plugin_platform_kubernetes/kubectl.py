@@ -208,6 +208,18 @@ def contexts_of(config: dict) -> list[dict]:
     return out
 
 
+def log_stamp(seconds: str, fraction: str | None) -> str:
+    """A log line's UTC stamp (its seconds and their fraction) in the logs' form: local time with microseconds and
+    its offset (liminal-libs 1.115.0's logs.shown); with an older library, the local time of day as before."""
+    try:
+        from liminal_libs.logs import shown
+    except ImportError:
+        shown = None
+    if shown is not None:
+        return shown(f"{seconds}.{(fraction or '').ljust(9, '0')}Z")
+    return local_time(datetime.strptime(seconds, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc), "%H:%M:%S")
+
+
 def local_time(moment: datetime, fmt: str = "%b %d %H:%M") -> str:
     """An aware time at this machine's local time (in UTC where Windows cannot take it there: a time near 1970)."""
     try:
@@ -299,13 +311,13 @@ def service_view(s: dict) -> dict:
 
 
 def log_lines(out: str) -> list[str]:
-    """kubectl logs --timestamps' lines, each at this machine's local time and cut at LINE_CHARS."""
+    """kubectl logs --timestamps' lines, each at this machine's local time (the logs' form: microseconds and the
+    offset) and cut at LINE_CHARS."""
     shown = []
     for line in (out or "").splitlines():
         m = STAMP.match(line)
-        if m:
-            when = local_time(datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc), "%H:%M:%S")
-            shown.append(f"{when} {m.group(3)}"[:LINE_CHARS])
+        if m:  # the logs' form (0.3.6): local time, microseconds, its offset
+            shown.append(f"{log_stamp(m.group(1), m.group(2))} {m.group(3)}"[:LINE_CHARS])
         elif line.strip():
             shown.append(line[:LINE_CHARS])
     return shown

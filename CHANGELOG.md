@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6 (2026-12-04)
+
+Timestamps on every log for performance review (the user, 2026-12-04). A container's log lines on the plugin's
+page carry their stamp in the logs' standard form, local time with microseconds and its offset (liminal-libs
+1.115.0's `logs.shown`), where they showed the time of day alone; with an older library, as before.
+
 ## 0.3.5 (2026-11-30, provisional)
 
 The user's answer of 2026-11-30 to what NL 6 left open ("Keep it until answered"). On liminal-libs 1.111.1; also holds

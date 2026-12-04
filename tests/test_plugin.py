@@ -323,7 +323,10 @@ def test_a_deployment_scaled_and_restarted_a_pod_deleted_and_its_log_read_once_c
     log = p.ask("logs", "kind-liminal", "liminal/worker-5f6d7c8b9-x2k4q", "worker", 50, "yes")
     assert ["-n", "liminal", "logs", "worker-5f6d7c8b9-x2k4q", "-c", "worker", "--tail", "50", "--timestamps", "--previous"] in cluster.asked
     t = kc.local_time(datetime(2026, 11, 8, 9, 30, 1, tzinfo=UTC), "%H:%M:%S")
-    assert log["lines"][0] == f"{t} worker: starting" and len(log["lines"]) == 3
+    # 0.3.6: the logs' form, local time with microseconds and its offset (liminal-libs 1.115.0; nanoseconds cut)
+    stamp, _, rest = log["lines"][0].partition(" ")
+    assert rest == "worker: starting" and len(log["lines"]) == 3 and f"T{t}.123456" in stamp
+    assert datetime.fromisoformat(stamp) == datetime(2026, 11, 8, 9, 30, 1, 123456, tzinfo=UTC)
     assert log["said"] == ("the last 3 lines of liminal/worker-5f6d7c8b9-x2k4q's log (worker), the run before in kind-liminal "
                            f"({kc.local_time(datetime(2026, 11, 8, 9, 30, tzinfo=UTC))})")
     assert p.ask("logs", "kind-liminal", "liminal/worker-5f6d7c8b9-x2k4q", None, 2, None)["lines"] == log["lines"][-2:]
