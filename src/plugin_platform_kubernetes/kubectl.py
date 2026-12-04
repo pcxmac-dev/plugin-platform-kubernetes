@@ -216,8 +216,14 @@ def log_stamp(seconds: str, fraction: str | None) -> str:
     except ImportError:
         shown = None
     if shown is not None:
-        return shown(f"{seconds}.{(fraction or '').ljust(9, '0')}Z")
-    return local_time(datetime.strptime(seconds, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc), "%H:%M:%S")
+        try:  # (a library whose shown raised on a stamp before 1970 or of year 1: the time of day instead)
+            return shown(f"{seconds}.{(fraction or '').ljust(9, '0')}Z")
+        except (OSError, OverflowError, ValueError):
+            pass
+    try:
+        return local_time(datetime.strptime(seconds, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc), "%H:%M:%S")
+    except (OSError, OverflowError, ValueError):  # never a whole read lost for one odd stamp: shown as it came
+        return f"{seconds}Z"
 
 
 def local_time(moment: datetime, fmt: str = "%b %d %H:%M") -> str:
